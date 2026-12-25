@@ -1,12 +1,12 @@
 :root {
   color-scheme: light;
   --bg: #f4f5f3; --card: #fff; --soft: #e9ebe7; --ink: #1a1f1c; --muted: #5d665f; --line: #dfe2dc;
-  --accent: #0b6b57; --on-accent: #fff; --in: #0b6b57; --bad: #b3261e; --warn-bg: #fff1d0; --warn-ink: #4d3800;
+  --accent: #0b6b57; --on-accent: #fff; --in: #0b6b57; --bad: #b3261e; --warn-bg: #fff1d0; --warn-ink: #4d3800; --warn: #b86e00;
 }
 :root[data-theme="scuro"] {
   color-scheme: dark;
   --bg: #111412; --card: #1c211e; --soft: #2a312d; --ink: #eef1ee; --muted: #a3ada6; --line: #303833;
-  --accent: #5fcfb1; --on-accent: #06281f; --in: #5fcfb1; --bad: #ff9d94; --warn-bg: #3d3014; --warn-ink: #ffe5a8;
+  --accent: #5fcfb1; --on-accent: #06281f; --in: #5fcfb1; --bad: #ff9d94; --warn-bg: #3d3014; --warn-ink: #ffe5a8; --warn: #f0b84a;
 }
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
@@ -120,3 +120,7 @@ dialog.ask { margin: auto; width: min(360px, calc(100% - 32px)); border-radius: 
 .due .btn { padding: 0 8px; }
 .badge { position: absolute; margin: -4px 0 0 -4px; min-width: 20px; padding: 0 5px; border-radius: 10px; background: var(--bad); color: var(--card);
   font: 700 13px/20px -apple-system, system-ui, sans-serif; }
+.warn::-webkit-progress-value { background: var(--warn); } .warn::-moz-progress-bar { background: var(--warn); }
+.over::-webkit-progress-value { background: var(--bad); border-radius: 0; } .over::-moz-progress-bar { background: var(--bad); }
+.card > .top, .card > .sub { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+button.card { display: block; text-align: left; } .big { font-size: 24px; } .center { text-align: center; }

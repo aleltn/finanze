@@ -1,8 +1,8 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.3.0';
-export const BACKUP_FORMAT = 2; // 2: aggiunti i ricorrenti; i backup di formato 1 restano leggibili
+export const APP_VERSION = '1.4.0';
+export const BACKUP_FORMAT = 3; // 2: ricorrenti, 3: budget; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
 
@@ -208,6 +208,42 @@ export function validateRecurring(r, accounts, categories) {
   return validateTransaction({ ...r, date: r.nextDate }, accounts, categories);
 }
 
+/* ---------- Budget ---------- */
+// Un budget ha lo stesso id della categoria. limits: [{ from: 'AAAA-MM', cents }] in ordine di mese:
+// ogni limite vale da quel mese in poi (0 = tolto), così i mesi passati conservano il loro.
+
+export const limitFor = (budget, ym) => budget?.limits.findLast((l) => l.from <= ym)?.cents || 0;
+
+/** Budget con il nuovo limite valido da `ym` in poi; null se non resta nessun limite. */
+export function setLimit(budget, id, ym, cents) {
+  const limits = (budget?.limits || []).filter((l) => l.from < ym);
+  if ((limits.at(-1)?.cents || 0) !== cents) limits.push({ from: ym, cents });
+  return limits.length ? { id, limits } : null;
+}
+
+/** 0 = tutto bene, 1 = almeno l'80%, 2 = almeno il 100% */
+export const budgetLevel = (spent, limit) => (spent >= limit ? 2 : spent * 100 >= limit * 80 ? 1 : 0);
+
+/** Situazione del mese per ogni categoria con un limite. */
+export function budgetStatus(budgets, transactions, ym) {
+  const spentBy = monthSummary(transactions, ym).byCategory;
+  return budgets.map((b) => {
+    const limit = limitFor(b, ym), spent = spentBy.get(b.id) || 0;
+    return { id: b.id, limit, spent, left: limit - spent, percent: limit ? Math.floor((spent * 100) / limit) : 0, level: budgetLevel(spent, limit) };
+  }).filter((b) => b.limit > 0);
+}
+
+/** Categorie che hanno appena superato una soglia (80% o 100%). */
+export function crossedBudgets(before, after) {
+  return after.filter((a) => a.level > (before.find((b) => b.id === a.id)?.level || 0));
+}
+
+function validBudget(b, categories) {
+  return categories.some((c) => c.id === b.id && c.kind === 'spesa') && Array.isArray(b.limits) && b.limits.length > 0
+    && b.limits.every((l, i) => l && isValidDate(`${l.from}-01`) && Number.isSafeInteger(l.cents) && l.cents >= 0 && l.cents <= MAX_CENTS
+      && (i === 0 || b.limits[i - 1].from < l.from));
+}
+
 /* ---------- Ricerca ---------- */
 
 export const PERIODS = { tutto: 'Sempre', mese: 'Questo mese', scorso: 'Mese scorso', tre: 'Ultimi 3 mesi', anno: 'Quest’anno', date: 'Scegli le date' };
@@ -287,8 +323,8 @@ async function checksum(data) {
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function createBackup({ accounts, categories, transactions, recurring = [], settings }, now) {
-  const data = { accounts, categories, transactions, recurring, settings };
+export async function createBackup({ accounts, categories, transactions, recurring = [], budgets = [], settings }, now) {
+  const data = { accounts, categories, transactions, recurring, budgets, settings };
   return JSON.stringify({
     app: BACKUP_APP, format: BACKUP_FORMAT, appVersion: APP_VERSION, exportedAt: now,
     checksum: await checksum(data), data,
@@ -308,8 +344,9 @@ export async function readBackup(text) {
   let d = f.data;
   if (!isObj(d) || !isObj(d.settings) || !Number.isSafeInteger(f.exportedAt)) bad('Il backup è incompleto.');
   if (f.checksum !== await checksum(d)) bad('Il backup è danneggiato o è stato modificato.');
-  if (f.format === 1) d = { ...d, recurring: [] };
-  for (const k of ['accounts', 'categories', 'transactions', 'recurring']) {
+  if (f.format < 2) d = { ...d, recurring: [] };
+  if (f.format < 3) d = { ...d, budgets: [] };
+  for (const k of ['accounts', 'categories', 'transactions', 'recurring', 'budgets']) {
     if (!Array.isArray(d[k]) || !d[k].every((x) => isObj(x) && str(x.id))) bad('Il backup è incompleto.');
     if (new Set(d[k].map((x) => x.id)).size !== d[k].length) bad('Il backup contiene elementi doppi.');
   }
@@ -332,6 +369,7 @@ export async function readBackup(text) {
     const err = validateRecurring(r, d.accounts, d.categories);
     if (err || !Number.isSafeInteger(r.createdAt)) bad(`Il backup contiene un ricorrente non valido. ${err || ''}`.trim());
   }
+  if (!d.budgets.every((b) => validBudget(b, d.categories))) bad('Il backup contiene un budget non valido.');
   return { data: d, exportedAt: f.exportedAt };
 }
 
