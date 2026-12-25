@@ -362,7 +362,7 @@ function viewRecurring() {
     h('div', { cls: 'bar' }, h('button', { onclick: () => { tab = 'altro'; render(); } }, '‹ Altro')),
     h('h1', {}, 'Ricorrenti'),
     h('div', { cls: 'card list' }, all.filter((r) => !r.paused).map(row),
-      h('button', { cls: 'row in', onclick: () => openRecurring(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi ricorrente')),
+      h('button', { cls: 'row link', onclick: () => openRecurring(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi ricorrente')),
     h('p', { cls: 'small muted field' }, 'Affitto, stipendio, abbonamenti… Il giorno della scadenza li trovi nel Riepilogo, da confermare. La data indicata è quella della prossima scadenza.'),
     ...(paused.length ? [h('h2', {}, 'Sospesi'), h('div', { cls: 'card list' }, paused.map(row))] : []),
   ];
@@ -423,7 +423,7 @@ function viewBudget() {
   const rows = sortedCategories().map((c) => [c, byId(list, c.id)]);
   const open = (c, cls, ...content) => (isNow && !c.archived ? h('button', { cls, onclick: () => openBudget(c) }, content) : h('div', { cls }, content));
   const meter = (b, label) => {
-    const bar = h('progress', { max: 100, cls: ['', 'warn', 'over'][b.level], 'aria-label': label });
+    const bar = h('progress', { max: 100, cls: ['ok', 'warn', 'over'][b.level], 'aria-label': label });
     bar.value = Math.min(b.percent, 100);
     return bar;
   };
@@ -508,7 +508,7 @@ function viewCategories() {
     h('h1', {}, 'Categorie'),
     h('div', { cls: 'field' }, segmented([['spesa', 'Spese'], ['entrata', 'Entrate']], categoryKind, (v) => { categoryKind = v; render(); }, 'Tipo di categoria')),
     h('div', { cls: 'card list' }, active.map(row),
-      h('button', { cls: 'row in', onclick: () => openCategory(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi categoria')),
+      h('button', { cls: 'row link', onclick: () => openCategory(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi categoria')),
     h('p', { cls: 'small muted field' }, 'Tocca una categoria per modificarla. Con ↑ la sposti più in alto anche in “Nuovo movimento”.'),
     ...(archived.length ? [h('h2', {}, 'Archiviate'), h('div', { cls: 'card list' }, archived.map((c) => row(c, 0)))] : []),
   ];
@@ -607,7 +607,7 @@ function viewSummary() {
     h('b', { cls: `num ${cls}` }, euro(v)), h('span', { cls: 'small muted' }, delta(v - prev)));
   return [
     monthNav(), ...notices(), dueCard(), budgetCard(),
-    h('div', { cls: 'card' },
+    h('div', { cls: 'card herocard' },
       h('span', { cls: 'small muted' }, isNow ? 'Saldo totale' : `Saldo al ${L.formatDate(end)}`),
       h('div', { cls: 'hero num' }, euro(L.totalBalance(balances)))),
     h('div', { cls: 'card list' }, sortedAccounts().filter((a) => !a.archived || balances.get(a.id) !== 0).map((a) =>
@@ -765,7 +765,7 @@ function viewOther() {
       sortedAccounts().map((a) => h('button', { cls: 'row', onclick: () => openAccount(a) }, h('span', { cls: 'ico' }, accIcon(a)),
         h('div', { cls: 'grow' }, h('div', {}, a.name), a.archived && h('div', { cls: 'small muted' }, 'Archiviato')),
         h('span', { cls: 'num' }, euro(balances.get(a.id))), h('span', { cls: 'muted' }, '›'))),
-      h('button', { cls: 'row in', onclick: () => openAccount(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi conto')),
+      h('button', { cls: 'row link', onclick: () => openAccount(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi conto')),
     h('h2', {}, 'Organizza'),
     h('div', { cls: 'card list' }, h('button', { cls: 'row', onclick: () => { tab = 'ricorrenti'; render(); } }, h('span', { cls: 'ico' }, '🗓️'),
       h('div', { cls: 'grow' }, 'Movimenti ricorrenti'), h('span', { cls: 'muted' }, '›')), h('button', { cls: 'row', onclick: () => { tab = 'categorie'; render(); } }, h('span', { cls: 'ico' }, '🏷️'),
@@ -832,7 +832,7 @@ function applyTheme() {
   const t = data.meta.theme || 'auto';
   const dark = t === 'scuro' || (t === 'auto' && systemDark.matches);
   document.documentElement.dataset.theme = dark ? 'scuro' : 'chiaro';
-  $('meta[name=theme-color]').content = dark ? '#111412' : '#f4f5f3';
+  $('meta[name=theme-color]').content = dark ? '#160e0f' : '#faf6f0';
 }
 
 let shown = null;

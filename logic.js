@@ -1,7 +1,7 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.4.1';
+export const APP_VERSION = '1.5.0';
 export const BACKUP_FORMAT = 3; // 2: ricorrenti, 3: budget; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
