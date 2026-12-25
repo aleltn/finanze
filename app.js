@@ -106,10 +106,10 @@ const select = (label, items, value, onpick) => h('label', { cls: 'field' }, h('
   h('select', { cls: 'input', 'aria-label': label, value, onchange: (e) => onpick(e.target.value) },
     items.map(([v, text]) => h('option', { value: v, ...(v === value && { selected: true }) }, text))
       .map((o, i) => { o.value = items[i][0]; return o; })));
-function dateField(value, onpick) {
+function dateField(value, onpick, label = 'Data') {
   const text = h('span', { cls: 'num' }, L.formatDate(value));
-  return h('div', { cls: 'field' }, h('span', {}, 'Data'), h('div', { cls: 'date' }, text,
-    h('input', { type: 'date', 'aria-label': 'Data', max: today(), value,
+  return h('div', { cls: 'field' }, h('span', {}, label), h('div', { cls: 'date' }, text,
+    h('input', { type: 'date', 'aria-label': label, max: today(), value,
       onclick: (e) => { try { e.target.showPicker(); } catch { /* si apre da solo */ } },
       onchange: (e) => { if (!e.target.value) e.target.value = value; value = e.target.value; text.textContent = L.formatDate(value); onpick(value); } })));
 }
@@ -413,16 +413,19 @@ function viewSummary() {
       const share = c.current.expense ? Math.round((x.cents * 100) / c.current.expense) : 0;
       const bar = h('progress', { max: c.categories[0].cents || 1, 'aria-label': `${k.name}: ${share}% delle spese` });
       bar.value = x.cents;
-      return h('div', { cls: 'catrow' },
+      return h('button', { cls: 'catrow', onclick: () => {
+        filter = { ...L.NO_FILTER, categoryId: x.id, period: 'meseScelto', from: `${month}-01`, to: end };
+        openSearch('riepilogo');
+      } },
         h('div', { cls: 'top' }, h('span', {}, `${k.icon} ${k.name}`), h('b', { cls: 'num' }, euro(x.cents))), bar,
         h('div', { cls: 'sub small muted' }, h('span', {}, `${share}%`), h('span', {}, delta(x.cents - x.prevCents))));
     }) : h('div', { cls: 'empty' }, 'Nessuna spesa in questo mese.')),
   ];
 }
 
-function viewTransactions() {
-  const list = L.sortTransactions(data.transactions.filter((t) => t.date.startsWith(month)));
-  const out = [monthNav()];
+/** Elenco di movimenti raggruppati per giorno. */
+function dayList(list) {
+  const out = [];
   let day = null, box = null;
   for (const t of list) {
     if (t.date !== day) {
@@ -441,8 +444,106 @@ function viewTransactions() {
       h('span', { cls: `num ${t.type === 'entrata' ? 'in' : transfer ? 'muted' : ''}` },
         transfer ? euro(t.amountCents) : euro(t.type === 'spesa' ? -t.amountCents : t.amountCents, { plus: true }))));
   }
-  if (!list.length) out.push(h('div', { cls: 'empty' }, 'Nessun movimento in questo mese. Tocca + per aggiungerne uno.'));
   return out;
+}
+
+function viewTransactions() {
+  const list = L.sortTransactions(data.transactions.filter((t) => t.date.startsWith(month)));
+  return [monthNav(),
+    h('button', { cls: 'input searchbtn', onclick: () => { filter = { ...L.NO_FILTER }; openSearch('movimenti'); $('#q').focus(); } }, '🔍 Cerca in tutti i movimenti'),
+    ...(list.length ? dayList(list) : [h('div', { cls: 'empty' }, 'Nessun movimento in questo mese. Tocca + per aggiungerne uno.')])];
+}
+
+/* ---------- Ricerca e filtri ---------- */
+
+const PAGE = 200;
+const TYPES = [['', 'Tutti'], ['spesa', 'Spese'], ['entrata', 'Entrate'], ['trasferimento', 'Trasferim.']];
+let filter = { ...L.NO_FILTER };
+let searchFrom = 'movimenti';
+let limit = PAGE;
+
+function openSearch(from) { searchFrom = from; limit = PAGE; tab = 'cerca'; shown = null; render(); }
+
+/** I filtri attivi, ognuno con il modo per toglierlo. */
+function activeFilters() {
+  const f = filter, out = [];
+  const add = (text, off) => out.push([text, off]);
+  if (f.type) add(TYPES.find(([v]) => v === f.type)[1], { type: '' });
+  if (f.period === 'date') add(`${L.formatDate(f.from)} – ${L.formatDate(f.to)}`, { period: 'tutto' });
+  else if (f.period === 'meseScelto') add(L.monthLabel(f.from.slice(0, 7)), { period: 'tutto' });
+  else if (f.period !== 'tutto') add(L.PERIODS[f.period], { period: 'tutto' });
+  if (f.accountId) add(byId(data.accounts, f.accountId).name, { accountId: '' });
+  if (f.categoryId) { const c = byId(data.categories, f.categoryId); add(`${c.icon} ${c.name}`, { categoryId: '' }); }
+  if (f.min !== null) add(`da ${euro(f.min)}`, { min: null });
+  if (f.max !== null) add(`fino a ${euro(f.max)}`, { max: null });
+  return out;
+}
+
+function viewSearch() {
+  // Conto o categoria potrebbero essere stati eliminati nel frattempo
+  if (!byId(data.accounts, filter.accountId)) filter.accountId = '';
+  if (!byId(data.categories, filter.categoryId)) filter.categoryId = '';
+  const results = h('div');
+  const draw = () => {
+    const found = L.sortTransactions(L.filterTransactions(data.transactions, filter, data.accounts, data.categories, today()));
+    const sum = L.totals(found);
+    results.replaceChildren(
+      h('div', { cls: 'card', role: 'status' },
+        h('b', {}, found.length === 1 ? '1 movimento' : `${found.length} movimenti`),
+        h('div', { cls: 'bar small muted' }, h('span', { cls: 'num' }, `Entrate ${euro(sum.income)}`), h('span', { cls: 'num' }, `Spese ${euro(sum.expense)}`))),
+      ...(found.length ? dayList(found.slice(0, limit)) : [h('div', { cls: 'empty' }, 'Nessun movimento trovato. Prova a togliere un filtro.')]),
+      found.length > limit ? h('button', { cls: 'btn wide', onclick: () => { limit += PAGE; draw(); } }, 'Mostra altri') : '');
+  };
+  draw();
+  const q = h('input', { id: 'q', cls: 'input', type: 'search', placeholder: 'Testo o importo', 'aria-label': 'Cerca',
+    autocomplete: 'off', enterkeyhint: 'search', value: filter.text,
+    oninput: () => { filter.text = q.value; limit = PAGE; draw(); }, onkeydown: (e) => { if (e.key === 'Enter') q.blur(); } });
+  const active = activeFilters();
+  return [
+    h('div', { cls: 'bar' }, h('button', { onclick: () => { tab = searchFrom; render(); } }, searchFrom === 'riepilogo' ? '‹ Riepilogo' : '‹ Movimenti')),
+    h('h1', {}, 'Cerca'),
+    h('div', { cls: 'actions' }, q, h('button', { cls: 'btn filterbtn', onclick: openFilters }, active.length ? `Filtri (${active.length})` : 'Filtri')),
+    active.length > 0 && h('div', { cls: 'chips' }, active.map(([text, off]) =>
+      h('button', { 'aria-label': `Togli filtro ${text}`, onclick: () => { filter = { ...filter, ...off }; limit = PAGE; render(); } }, `${text} ✕`))),
+    results,
+  ].filter(Boolean);
+}
+
+function openFilters() {
+  const f = { ...filter };
+  const box = h('div', { cls: 'scroll' });
+  const money = (label, v) => h('input', { cls: 'input num', inputmode: 'decimal', placeholder: label, 'aria-label': `Importo ${label.toLowerCase()}`, autocomplete: 'off', value: v === null ? '' : L.centsToInput(v) });
+  const min = money('Minimo', f.min), max = money('Massimo', f.max);
+  const draw = () => {
+    const custom = f.period === 'date';
+    if (custom) { f.from ||= `${today().slice(0, 7)}-01`; f.to ||= today(); }
+    const cats = sortedCategories().filter((c) => !f.type || c.kind === f.type);
+    if (!cats.some((c) => c.id === f.categoryId)) f.categoryId = '';
+    const periods = Object.entries(L.PERIODS);
+    if (f.period === 'meseScelto') periods.splice(1, 0, ['meseScelto', L.monthLabel(f.from.slice(0, 7))]);
+    const both = (c) => (f.type ? '' : c.kind === 'spesa' ? ' (spesa)' : ' (entrata)');
+    box.replaceChildren(
+      h('div', { cls: 'field' }, segmented(TYPES, f.type, (v) => { f.type = v; draw(); }, 'Tipo di movimento')),
+      select('Periodo', periods, f.period, (v) => { if (f.period === 'meseScelto') f.from = f.to = ''; f.period = v; draw(); }),
+      custom ? h('div', { cls: 'two' }, dateField(f.from, (v) => { f.from = v; }, 'Dal'), dateField(f.to, (v) => { f.to = v; }, 'Al')) : '',
+      select('Conto', [['', 'Tutti i conti'], ...sortedAccounts().map((a) => [a.id, `${accIcon(a)} ${a.name}`])], f.accountId, (v) => { f.accountId = v; }),
+      f.type === 'trasferimento' ? '' : select('Categoria', [['', 'Tutte le categorie'], ...cats.map((c) => [c.id, `${c.icon} ${c.name}${both(c)}`])], f.categoryId, (v) => { f.categoryId = v; }),
+      h('div', { cls: 'field' }, h('span', {}, 'Importo'), h('div', { cls: 'two' }, min, max)));
+    if (f.type === 'trasferimento') f.categoryId = '';
+  };
+  draw();
+  sheet('Filtri', (close) => h('button', { type: 'button', onclick: () => { filter = { ...L.NO_FILTER, text: filter.text }; close(); limit = PAGE; render(); } }, 'Azzera'),
+    (error) => [box, error, h('button', { cls: 'btn main' }, 'Mostra risultati')],
+    () => {
+      const read = (i) => (i.value.trim() === '' ? null : L.parseEuro(i.value) ?? NaN);
+      f.min = read(min); f.max = read(max);
+      if ([f.min, f.max].some((v) => Number.isNaN(v) || v < 0)) return 'Importo non valido. Esempio: 12,50';
+      if (f.min !== null && f.max !== null && f.min > f.max) return 'Il minimo è più alto del massimo.';
+      if (f.period === 'date' && f.from > f.to) return 'La prima data viene dopo la seconda.';
+      filter = f; limit = PAGE;
+      render();
+      return null;
+    });
 }
 
 function viewOther() {
@@ -514,7 +615,7 @@ function viewWelcome() {
   ];
 }
 
-const VIEWS = { riepilogo: viewSummary, movimenti: viewTransactions, altro: viewOther, categorie: viewCategories };
+const VIEWS = { riepilogo: viewSummary, movimenti: viewTransactions, altro: viewOther, categorie: viewCategories, cerca: viewSearch };
 
 const systemDark = matchMedia('(prefers-color-scheme: dark)');
 function applyTheme() {
@@ -534,7 +635,7 @@ function render() {
   $('#view').replaceChildren(...(gate ? viewInstall() : ready ? VIEWS[tab]() : viewWelcome()));
   scrollTo(0, y);
   shown = key;
-  const item = (id, icon, text) => h('button', { 'aria-current': (tab === id || (id === 'altro' && tab === 'categorie')) && 'page', onclick: () => { tab = id; render(); } }, h('span', {}, icon), text);
+  const item = (id, icon, text) => h('button', { 'aria-current': (tab === id || (id === 'altro' && tab === 'categorie') || (id === 'movimenti' && tab === 'cerca')) && 'page', onclick: () => { tab = id; render(); } }, h('span', {}, icon), text);
   $('#nav').hidden = !ready || gate;
   $('#nav').replaceChildren(item('riepilogo', '📊', 'Riepilogo'), item('movimenti', '🧾', 'Movimenti'),
     h('button', { cls: 'add', onclick: () => openTransaction(null) }, h('span', {}, '+'), 'Aggiungi'), item('altro', '⚙️', 'Altro'));

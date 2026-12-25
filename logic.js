@@ -1,7 +1,7 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.0';
 export const BACKUP_FORMAT = 1;
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
@@ -161,6 +161,54 @@ export function compareMonths(transactions, ym, today) {
 /** Movimenti dal più recente. */
 export const sortTransactions = (list) =>
   [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt - a.createdAt));
+
+/* ---------- Ricerca ---------- */
+
+export const PERIODS = { tutto: 'Sempre', mese: 'Questo mese', scorso: 'Mese scorso', tre: 'Ultimi 3 mesi', anno: 'Quest’anno', date: 'Scegli le date' };
+export const NO_FILTER = { text: '', type: '', accountId: '', categoryId: '', period: 'tutto', from: '', to: '', min: null, max: null };
+
+/** Prima e ultima data del periodo scelto (testo vuoto = nessun limite). */
+export function periodRange(f, today) {
+  const ym = today.slice(0, 7);
+  const whole = (a, b) => [`${a}-01`, `${b}-${daysInMonth(b)}`];
+  switch (f.period) {
+    case 'mese': return whole(ym, ym);
+    case 'scorso': return whole(addMonths(ym, -1), addMonths(ym, -1));
+    case 'tre': return whole(addMonths(ym, -2), ym); // mese in corso e i due precedenti
+    case 'anno': return [`${ym.slice(0, 4)}-01-01`, `${ym.slice(0, 4)}-12-31`];
+    case 'meseScelto': // un mese preciso, aperto dal riepilogo
+    case 'date': return [f.from, f.to];
+    default: return ['', ''];
+  }
+}
+
+const plain = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').replace(/’/g, "'").toLocaleLowerCase('it');
+
+/** Movimenti che rispettano tutti i filtri. Maiuscole e accenti non contano; ogni parola deve comparire. */
+export function filterTransactions(transactions, f, accounts, categories, today) {
+  const names = new Map([...accounts, ...categories].map((x) => [x.id, x.name]));
+  const words = plain(f.text).split(/\s+/).filter((w) => w && w !== '€');
+  const [from, to] = periodRange(f, today);
+  return transactions.filter((t) => {
+    if (f.type && t.type !== f.type) return false;
+    if (f.accountId && t.accountId !== f.accountId && t.toAccountId !== f.accountId) return false;
+    if (f.categoryId && t.categoryId !== f.categoryId) return false;
+    if ((from && t.date < from) || (to && t.date > to)) return false;
+    if (f.min !== null && t.amountCents < f.min) return false;
+    if (f.max !== null && t.amountCents > f.max) return false;
+    if (!words.length) return true;
+    const text = plain([t.note, names.get(t.accountId), names.get(t.toAccountId), names.get(t.categoryId),
+      t.type === 'trasferimento' && t.type].filter(Boolean).join(' '));
+    const amount = centsToInput(t.amountCents); // "12" e "12,5" trovano 12,50 €
+    return words.every((w) => text.includes(w) || (/^\d[\d.,]*$/.test(w) && amount.startsWith(w.replace(/\.(?=\d{3})/g, '').replace('.', ','))));
+  });
+}
+
+/** Totali dei movimenti trovati; i trasferimenti non contano. */
+export function totals(transactions) {
+  const sum = (type) => transactions.reduce((s, t) => (t.type === type ? s + t.amountCents : s), 0);
+  return { income: sum('entrata'), expense: sum('spesa') };
+}
 
 /* ---------- Categorie ---------- */
 
