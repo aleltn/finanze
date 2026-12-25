@@ -1,14 +1,16 @@
 // Archivio locale (IndexedDB). I dati non lasciano mai il telefono.
-const NAME = 'finanze', VERSION = 1;
-const STORES = ['accounts', 'categories', 'transactions'];
+const NAME = 'finanze', VERSION = 2; // 2: movimenti ricorrenti
+const STORES = ['accounts', 'categories', 'transactions', 'recurring'];
 let dbPromise = null;
 
 function open() {
   dbPromise ??= new Promise((resolve, reject) => {
     const req = indexedDB.open(NAME, VERSION);
     req.onupgradeneeded = () => {
-      for (const s of STORES) req.result.createObjectStore(s, { keyPath: 'id' });
-      req.result.createObjectStore('meta', { keyPath: 'key' });
+      // Crea solo ciò che manca: i dati delle versioni precedenti restano dove sono
+      const missing = (s) => !req.result.objectStoreNames.contains(s);
+      for (const s of STORES.filter(missing)) req.result.createObjectStore(s, { keyPath: 'id' });
+      if (missing('meta')) req.result.createObjectStore('meta', { keyPath: 'key' });
     };
     req.onsuccess = () => {
       const db = req.result;
@@ -50,6 +52,7 @@ export function loadAll() {
       accounts: reqs.accounts.result,
       categories: reqs.categories.result,
       transactions: reqs.transactions.result,
+      recurring: reqs.recurring.result,
       meta: Object.fromEntries(reqs.meta.result.map((m) => [m.key, m.value])),
     });
   });

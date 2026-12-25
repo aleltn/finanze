@@ -115,3 +115,8 @@ dialog.ask { margin: auto; width: min(360px, calc(100% - 32px)); border-radius: 
 .actions .input { flex: 1; min-width: 0; } input[type=search] { appearance: none; -webkit-appearance: none; } .btn.filterbtn { flex: none; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .chips button { min-height: 40px; padding: 0 12px; border-radius: 20px; background: var(--soft); font-size: 15px; }
+.due { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--line); }
+.due .top { display: flex; justify-content: space-between; gap: 12px; } .due .name { overflow-wrap: anywhere; }
+.due .btn { padding: 0 8px; }
+.badge { position: absolute; margin: -4px 0 0 -4px; min-width: 20px; padding: 0 5px; border-radius: 10px; background: var(--bad); color: var(--card);
+  font: 700 13px/20px -apple-system, system-ui, sans-serif; }

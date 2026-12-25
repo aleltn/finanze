@@ -1,8 +1,8 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.2.0';
-export const BACKUP_FORMAT = 1;
+export const APP_VERSION = '1.3.0';
+export const BACKUP_FORMAT = 2; // 2: aggiunti i ricorrenti; i backup di formato 1 restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
 
@@ -162,6 +162,52 @@ export function compareMonths(transactions, ym, today) {
 export const sortTransactions = (list) =>
   [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt - a.createdAt));
 
+/* ---------- Ricorrenti ---------- */
+// nextDate: prossima scadenza. day: giorno del mese voluto (31 = ultimo giorno nei mesi più corti).
+
+export const FREQUENCIES = {
+  settimanale: { label: 'Ogni settimana', days: 7 },
+  quindicinale: { label: 'Ogni 2 settimane', days: 14 },
+  mensile: { label: 'Ogni mese', months: 1 },
+  bimestrale: { label: 'Ogni 2 mesi', months: 2 },
+  trimestrale: { label: 'Ogni 3 mesi', months: 3 },
+  semestrale: { label: 'Ogni 6 mesi', months: 6 },
+  annuale: { label: 'Ogni anno', months: 12 },
+};
+
+/** La scadenza successiva a nextDate. */
+export function followingDate({ nextDate, freq, day }) {
+  const { days, months } = FREQUENCIES[freq];
+  if (days) return new Date(Date.parse(`${nextDate}T00:00:00Z`) + days * DAY).toISOString().slice(0, 10);
+  const ym = addMonths(nextDate.slice(0, 7), months);
+  return `${ym}-${pad(Math.min(day, daysInMonth(ym)))}`;
+}
+export const advance = (r) => ({ ...r, nextDate: followingDate(r) });
+
+/** Salta le scadenze passate (serve quando si riattiva un ricorrente sospeso). */
+export function skipPast(r, today) {
+  while (r.nextDate < today) r = advance(r);
+  return r;
+}
+
+/** Ricorrenti da confermare, dal più vecchio; `more` conta le ulteriori scadenze arretrate. */
+export function dueRecurring(recurring, today) {
+  return recurring.filter((r) => !r.paused && r.nextDate <= today)
+    .sort((a, b) => (a.nextDate < b.nextDate ? -1 : a.nextDate > b.nextDate ? 1 : a.createdAt - b.createdAt))
+    .map((rec) => {
+      let more = 0;
+      for (let r = advance(rec); r.nextDate <= today && more < 99; r = advance(r)) more++;
+      return { rec, more };
+    });
+}
+
+export function validateRecurring(r, accounts, categories) {
+  if (typeof r.note !== 'string' || !r.note) return 'Scrivi una descrizione.';
+  if (!Object.hasOwn(FREQUENCIES, r.freq)) return 'Scegli ogni quanto si ripete.';
+  if (!Number.isInteger(r.day) || r.day < 1 || r.day > 31) return 'Giorno non valido.';
+  return validateTransaction({ ...r, date: r.nextDate }, accounts, categories);
+}
+
 /* ---------- Ricerca ---------- */
 
 export const PERIODS = { tutto: 'Sempre', mese: 'Questo mese', scorso: 'Mese scorso', tre: 'Ultimi 3 mesi', anno: 'Quest’anno', date: 'Scegli le date' };
@@ -241,8 +287,8 @@ async function checksum(data) {
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function createBackup({ accounts, categories, transactions, settings }, now) {
-  const data = { accounts, categories, transactions, settings };
+export async function createBackup({ accounts, categories, transactions, recurring = [], settings }, now) {
+  const data = { accounts, categories, transactions, recurring, settings };
   return JSON.stringify({
     app: BACKUP_APP, format: BACKUP_FORMAT, appVersion: APP_VERSION, exportedAt: now,
     checksum: await checksum(data), data,
@@ -259,10 +305,11 @@ export async function readBackup(text) {
   if (!isObj(f) || f.app !== BACKUP_APP) bad('Questo file non è un backup di Finanze.');
   if (!Number.isInteger(f.format) || f.format < 1) bad('Versione del backup non riconosciuta.');
   if (f.format > BACKUP_FORMAT) bad('Il backup viene da una versione più recente: aggiorna prima l’app.');
-  const d = f.data;
+  let d = f.data;
   if (!isObj(d) || !isObj(d.settings) || !Number.isSafeInteger(f.exportedAt)) bad('Il backup è incompleto.');
   if (f.checksum !== await checksum(d)) bad('Il backup è danneggiato o è stato modificato.');
-  for (const k of ['accounts', 'categories', 'transactions']) {
+  if (f.format === 1) d = { ...d, recurring: [] };
+  for (const k of ['accounts', 'categories', 'transactions', 'recurring']) {
     if (!Array.isArray(d[k]) || !d[k].every((x) => isObj(x) && str(x.id))) bad('Il backup è incompleto.');
     if (new Set(d[k].map((x) => x.id)).size !== d[k].length) bad('Il backup contiene elementi doppi.');
   }
@@ -280,6 +327,10 @@ export async function readBackup(text) {
     if (err || typeof t.note !== 'string' || !Number.isSafeInteger(t.createdAt)) {
       bad(`Il backup contiene un movimento non valido. ${err || ''}`.trim());
     }
+  }
+  for (const r of d.recurring) {
+    const err = validateRecurring(r, d.accounts, d.categories);
+    if (err || !Number.isSafeInteger(r.createdAt)) bad(`Il backup contiene un ricorrente non valido. ${err || ''}`.trim());
   }
   return { data: d, exportedAt: f.exportedAt };
 }

@@ -20,7 +20,7 @@ function h(tag, props = {}, ...children) {
   return el;
 }
 
-let data = { accounts: [], categories: [], transactions: [], meta: {} };
+let data = { accounts: [], categories: [], transactions: [], recurring: [], meta: {} };
 let tab = 'riepilogo';
 let month = today().slice(0, 7);
 let lastDay = today();
@@ -106,33 +106,36 @@ const select = (label, items, value, onpick) => h('label', { cls: 'field' }, h('
   h('select', { cls: 'input', 'aria-label': label, value, onchange: (e) => onpick(e.target.value) },
     items.map(([v, text]) => h('option', { value: v, ...(v === value && { selected: true }) }, text))
       .map((o, i) => { o.value = items[i][0]; return o; })));
-function dateField(value, onpick, label = 'Data') {
+function dateField(value, onpick, label = 'Data', max = today()) {
   const text = h('span', { cls: 'num' }, L.formatDate(value));
   return h('div', { cls: 'field' }, h('span', {}, label), h('div', { cls: 'date' }, text,
-    h('input', { type: 'date', 'aria-label': label, max: today(), value,
+    h('input', { type: 'date', 'aria-label': label, max, value,
       onclick: (e) => { try { e.target.showPicker(); } catch { /* si apre da solo */ } },
       onchange: (e) => { if (!e.target.value) e.target.value = value; value = e.target.value; text.textContent = L.formatDate(value); onpick(value); } })));
 }
 
 /* ---------- Nuovo movimento ---------- */
 
-function openTransaction(old) {
+/** old: movimento da modificare. plan: ricorrente da confermare, con i dati già compilati. */
+function openTransaction(old, plan) {
   const m = data.meta;
-  const usable = (a) => !a.archived || a.id === old?.accountId || a.id === old?.toAccountId;
+  const src = old || plan;
+  const usable = (a) => !a.archived || a.id === src?.accountId || a.id === src?.toAccountId;
   const accounts = sortedAccounts().filter(usable);
   const first = byId(accounts, m.lastAccountId)?.id || accounts[0].id;
   const t = old ? { ...old } : {
     id: crypto.randomUUID(), type: 'spesa', date: today(), accountId: first, toAccountId: null, categoryId: null, note: '', createdAt: now(),
+    ...(plan && plannedFields(plan)),
   };
   const amount = h('input', { inputmode: 'none', autocomplete: 'off', placeholder: '0,00', 'aria-label': 'Importo in euro', autofocus: true,
-    value: old ? L.centsToInput(old.amountCents) : '',
+    value: src ? L.centsToInput(src.amountCents) : '',
     oninput: (e) => { e.target.value = e.target.value.replace('.', ',').replace(/[^\d,]/g, ''); fit(); } });
   const fit = () => { amount.style.width = `${Math.max(4, amount.value.length) + 0.3}ch`; };
   fit();
   const note = h('input', { cls: 'input note', placeholder: 'Nota (facoltativa)', 'aria-label': 'Nota', maxlength: 200,
     enterkeyhint: 'done', autocomplete: 'off', value: t.note });
   const body = h('div');
-  let fresh = Boolean(old); // in modifica, il primo tasto sostituisce l'importo
+  let fresh = Boolean(src); // in modifica, il primo tasto sostituisce l'importo
 
   const drawBody = () => {
     const options = accounts.map((a) => [a.id, `${accIcon(a)} ${a.name}`]);
@@ -147,7 +150,7 @@ function openTransaction(old) {
     }
     const cats = h('div', { cls: 'cats', role: 'group', 'aria-label': 'Categoria' });
     const drawCats = () => cats.replaceChildren(...sortedCategories()
-      .filter((c) => c.kind === t.type && (!c.archived || c.id === old?.categoryId))
+      .filter((c) => c.kind === t.type && (!c.archived || c.id === src?.categoryId))
       .map((c) => h('button', { type: 'button', 'aria-pressed': String(c.id === t.categoryId),
         onclick: () => { t.categoryId = c.id; drawCats(); } }, h('span', {}, c.icon), c.name)));
     drawCats();
@@ -156,7 +159,7 @@ function openTransaction(old) {
   drawBody();
 
   const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', ',', '0', 'back'];
-  sheet(old ? 'Modifica' : 'Nuovo movimento',
+  sheet(old ? 'Modifica' : plan ? 'Conferma' : 'Nuovo movimento',
     old && ((close) => h('button', { type: 'button', cls: 'bad', onclick: () => guard(async () => {
       close();
       await commit({ del: { transactions: [old.id] } });
@@ -183,7 +186,8 @@ function openTransaction(old) {
       const err = L.validateTransaction(item, data.accounts, data.categories, today());
       if (err) return err;
       month = item.date.slice(0, 7);
-      await commit({ put: { transactions: [item] }, meta: old ? {} : { lastAccountId: item.accountId } });
+      await commit({ put: { transactions: [item], ...(plan && { recurring: [L.advance(plan)] }) },
+        meta: src ? {} : { lastAccountId: item.accountId } });
       const what = { spesa: 'Spesa', entrata: 'Entrata', trasferimento: 'Trasferimento' }[item.type];
       toast(`${what} di ${euro(item.amountCents)} ${old ? 'aggiornat' : 'salvat'}${transfer ? 'o' : 'a'}`);
       return null;
@@ -210,9 +214,11 @@ function openAccount(old) {
   let type = old?.type || 'corrente';
   const name = h('input', { cls: 'input', maxlength: 40, autocomplete: 'off', value: old?.name || '' });
   const bal = balanceInput(old?.initialCents || 0);
-  const used = old && data.transactions.some((t) => t.accountId === old.id || t.toAccountId === old.id);
+  const touches = (t) => t.accountId === old.id || t.toAccountId === old.id;
+  const used = old && (data.transactions.some(touches) || data.recurring.some(touches));
+  const planned = old && data.recurring.some((r) => !r.paused && touches(r));
   const balance = old && L.accountBalances(data.accounts, data.transactions).get(old.id);
-  const canHide = old && (old.archived || (balance === 0 && data.accounts.filter((a) => !a.archived).length > 1));
+  const canHide = old && (old.archived || (balance === 0 && !planned && data.accounts.filter((a) => !a.archived).length > 1));
   const lastOne = old && data.accounts.filter((a) => !a.archived && a.id !== old.id).length === 0;
   const secondary = (text, fn) => (close) => h('button', { type: 'button', cls: 'btn', onclick: () => guard(async () => { if (await fn() !== false) close(); }) }, text);
   let closeSheet = () => {};
@@ -227,6 +233,7 @@ function openAccount(old) {
         if (!await ask('Eliminare il conto?', `“${old.name}” non ha movimenti.`, 'Elimina')) return false;
         return commit({ del: { accounts: [old.id] } });
       })(() => closeSheet()),
+      planned && h('p', { cls: 'small muted field' }, 'Un movimento ricorrente usa questo conto: per archiviarlo, prima sospendi o modifica il ricorrente.'),
       old && !old.archived && balance !== 0 && h('p', { cls: 'small muted field' }, 'Per archiviarlo, porta prima il saldo a zero con un trasferimento.')),
     error, h('button', { cls: 'btn main' }, 'Salva'),
   ], async () => {
@@ -238,6 +245,122 @@ function openAccount(old) {
     return null;
   });
   closeSheet = () => d.close();
+}
+
+/* ---------- Ricorrenti ---------- */
+
+const plannedFields = (r) => ({ type: r.type, amountCents: r.amountCents, date: r.nextDate, accountId: r.accountId,
+  toAccountId: r.toAccountId, categoryId: r.categoryId, note: r.note });
+const recIcon = (r) => (r.type === 'trasferimento' ? '🔄' : byId(data.categories, r.categoryId).icon);
+const signed = (r) => (r.type === 'trasferimento' ? euro(r.amountCents) : euro(r.type === 'spesa' ? -r.amountCents : r.amountCents, { plus: true }));
+
+let settling = false;
+/** Conferma (o salta) la scadenza e passa alla successiva: le due modifiche vengono salvate insieme. */
+async function settle(rec, confirm) {
+  // Un doppio tocco non deve registrare due volte la stessa scadenza
+  if (settling || byId(data.recurring, rec.id)?.nextDate !== rec.nextDate) return;
+  settling = true;
+  try {
+    const next = L.advance(rec);
+    const item = { id: crypto.randomUUID(), ...plannedFields(rec), createdAt: now(), updatedAt: now() };
+    await commit({ put: { recurring: [next], ...(confirm && { transactions: [item] }) } });
+    toast(`${rec.note}: ${confirm ? 'registrato' : 'scadenza saltata'}`, 'Annulla', () => {
+      const cur = byId(data.recurring, rec.id);
+      if (!cur || cur.nextDate !== next.nextDate || cur.freq !== next.freq) return toast('Non si può annullare: il ricorrente è cambiato');
+      return commit({ put: { recurring: [{ ...cur, nextDate: rec.nextDate, day: rec.day }] }, del: confirm ? { transactions: [item.id] } : {} });
+    });
+  } finally { settling = false; }
+}
+
+function dueCard() {
+  const due = L.dueRecurring(data.recurring, today());
+  if (!due.length) return null;
+  return h('div', { cls: 'card' }, h('b', {}, `Da confermare (${due.length})`),
+    due.map(({ rec, more }) => h('div', { cls: 'due' },
+      h('div', { cls: 'top' }, h('span', { cls: 'name' }, `${recIcon(rec)} ${rec.note}`), h('b', { cls: `num ${rec.type === 'entrata' ? 'in' : ''}` }, signed(rec))),
+      h('div', { cls: 'small muted' }, `${L.formatDate(rec.nextDate)} · ${byId(data.accounts, rec.accountId).name}`,
+        more > 0 && ` · poi ${more === 1 ? 'un’altra scadenza arretrata' : `altre ${more} scadenze arretrate`}`),
+      h('div', { cls: 'actions' },
+        h('button', { cls: 'btn', 'aria-label': `Salta ${rec.note}`, onclick: () => guard(() => settle(rec, false)) }, 'Salta'),
+        h('button', { cls: 'btn', 'aria-label': `Modifica ${rec.note}`, onclick: () => openTransaction(null, rec) }, 'Modifica'),
+        h('button', { cls: 'btn main', 'aria-label': `Conferma ${rec.note}`, onclick: () => guard(() => settle(rec, true)) }, 'Conferma')))));
+}
+
+function openRecurring(old) {
+  const accounts = sortedAccounts().filter((a) => !a.archived || a.id === old?.accountId || a.id === old?.toAccountId);
+  const r = old ? { ...old } : { id: crypto.randomUUID(), type: 'spesa', note: '', freq: 'mensile', nextDate: today(), day: null,
+    accountId: accounts[0].id, toAccountId: null, categoryId: '', paused: false, createdAt: now() };
+  const name = h('input', { cls: 'input', maxlength: 60, autocomplete: 'off', placeholder: 'Es. Affitto', value: r.note });
+  const amount = h('input', { cls: 'input num', inputmode: 'decimal', autocomplete: 'off', placeholder: '0,00', value: old ? L.centsToInput(old.amountCents) : '' });
+  const body = h('div');
+  const draw = () => {
+    const options = accounts.map((a) => [a.id, `${accIcon(a)} ${a.name}`]);
+    const account = (label, key) => select(label, options, r[key], (v) => { r[key] = v; });
+    if (r.type === 'trasferimento') {
+      if (!r.toAccountId || r.toAccountId === r.accountId) r.toAccountId = accounts.find((a) => a.id !== r.accountId)?.id;
+      body.replaceChildren(h('div', { cls: 'two' }, account('Da', 'accountId'), account('A', 'toAccountId')));
+      return;
+    }
+    const cats = sortedCategories().filter((c) => c.kind === r.type && (!c.archived || c.id === old?.categoryId));
+    if (!cats.some((c) => c.id === r.categoryId)) r.categoryId = '';
+    body.replaceChildren(account('Conto', 'accountId'),
+      select('Categoria', [['', 'Scegli…'], ...cats.map((c) => [c.id, `${c.icon} ${c.name}`])], r.categoryId, (v) => { r.categoryId = v; }));
+  };
+  draw();
+  const secondary = (text, fn) => h('button', { type: 'button', cls: 'btn', onclick: () => guard(async () => { if (await fn() !== false) d.close(); }) }, text);
+  const activeAccounts = (x) => [x.accountId, x.type === 'trasferimento' && x.toAccountId].filter(Boolean).every((id) => !byId(data.accounts, id).archived);
+  const d = sheet(old ? 'Modifica ricorrente' : 'Nuovo ricorrente', null, (error) => [
+    h('div', { cls: 'scroll' },
+      segmented([['spesa', 'Spesa'], ['entrata', 'Entrata'], ['trasferimento', 'Trasferim.']], r.type, (v) => { r.type = v; error.textContent = ''; draw(); }, 'Tipo di movimento'),
+      h('label', { cls: 'field' }, h('span', {}, 'Descrizione'), name),
+      h('label', { cls: 'field' }, h('span', {}, 'Importo in euro'), amount),
+      body,
+      h('div', { cls: 'two' },
+        select('Si ripete', Object.entries(L.FREQUENCIES).map(([k, v]) => [k, v.label]), r.freq, (v) => { r.freq = v; }),
+        dateField(r.nextDate, (v) => { r.nextDate = v; }, 'Prossima scadenza', null)),
+      h('p', { cls: 'small muted field' }, old ? 'Le modifiche valgono dalla prossima scadenza. I movimenti già registrati non cambiano.'
+        : 'Se questo mese l’hai già registrato, scegli la scadenza successiva.'),
+      old && secondary(old.paused ? 'Riattiva' : 'Sospendi', async () => {
+        if (old.paused && !activeAccounts(old)) { error.textContent = 'Il conto è archiviato: riattivalo o scegline un altro e salva.'; return false; }
+        await commit({ put: { recurring: [old.paused ? { ...L.skipPast(old, today()), paused: false } : { ...old, paused: true }] } });
+        return toast(old.paused ? 'Ricorrente riattivato' : 'Ricorrente sospeso');
+      }),
+      old && secondary('Elimina', async () => {
+        if (!await ask('Eliminare il ricorrente?', `“${old.note}” non verrà più proposto. I movimenti già registrati restano.`, 'Elimina')) return false;
+        return commit({ del: { recurring: [old.id] } });
+      })),
+    error, h('button', { cls: 'btn main' }, 'Salva'),
+  ], async () => {
+    const transfer = r.type === 'trasferimento';
+    const item = { ...r, note: name.value.trim(), amountCents: L.parseEuro(amount.value) ?? 0,
+      categoryId: transfer ? null : r.categoryId, toAccountId: transfer ? r.toAccountId : null,
+      // Se la data non è stata toccata si conserva il giorno originale (es. il 31, anche se ora scade il 28)
+      day: old && old.nextDate === r.nextDate ? old.day : Number(r.nextDate.slice(8)) };
+    const err = L.validateRecurring(item, data.accounts, data.categories);
+    if (err) return err;
+    if (!item.paused && !activeAccounts(item)) return 'Il conto è archiviato: scegline un altro.';
+    if (item.nextDate !== old?.nextDate && item.nextDate < `${L.addMonths(today().slice(0, 7), -12)}-01`) return 'La scadenza è troppo indietro: al massimo un anno fa.';
+    await commit({ put: { recurring: [item] } });
+    toast('Ricorrente salvato');
+    return null;
+  });
+}
+
+function viewRecurring() {
+  const all = [...data.recurring].sort((a, b) => (a.nextDate < b.nextDate ? -1 : a.nextDate > b.nextDate ? 1 : a.createdAt - b.createdAt));
+  const row = (r) => h('button', { cls: 'row', onclick: () => openRecurring(r) }, h('span', { cls: 'ico' }, recIcon(r)),
+    h('div', { cls: 'grow' }, h('div', {}, r.note),
+      h('div', { cls: 'small muted' }, `${r.paused ? '' : `${L.formatDate(r.nextDate)} · `}${L.FREQUENCIES[r.freq].label}`)),
+    h('span', { cls: `num ${r.type === 'entrata' ? 'in' : ''}` }, signed(r)));
+  const paused = all.filter((r) => r.paused);
+  return [
+    h('div', { cls: 'bar' }, h('button', { onclick: () => { tab = 'altro'; render(); } }, '‹ Altro')),
+    h('h1', {}, 'Ricorrenti'),
+    h('div', { cls: 'card list' }, all.filter((r) => !r.paused).map(row),
+      h('button', { cls: 'row in', onclick: () => openRecurring(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi ricorrente')),
+    h('p', { cls: 'small muted field' }, 'Affitto, stipendio, abbonamenti… Il giorno della scadenza li trovi nel Riepilogo, da confermare. La data indicata è quella della prossima scadenza.'),
+    ...(paused.length ? [h('h2', {}, 'Sospesi'), h('div', { cls: 'card list' }, paused.map(row))] : []),
+  ];
 }
 
 /* ---------- Categorie ---------- */
@@ -260,6 +383,7 @@ function openCategory(old) {
   };
   draw();
   const uses = data.transactions.filter((t) => t.categoryId === c.id).length;
+  const planned = data.recurring.some((r) => r.categoryId === c.id);
   const others = data.categories.some((x) => x.kind === c.kind && !x.archived && x.id !== c.id);
   const secondary = (text, fn) => h('button', { type: 'button', cls: 'btn', onclick: () => guard(async () => { if (await fn() !== false) d.close(); }) }, text);
   const d = sheet(old ? 'Modifica categoria' : `Nuova categoria di ${c.kind}`, null, (error) => [
@@ -267,12 +391,12 @@ function openCategory(old) {
       h('label', { cls: 'field' }, h('span', {}, 'Nome'), name),
       h('div', { cls: 'field' }, h('span', {}, 'Icona'), grid), h('div', { cls: 'field' }, own),
       old && h('p', { cls: 'small muted field' }, uses === 0 ? 'Mai usata.'
-        : `Usata in ${uses} ${uses === 1 ? 'movimento' : 'movimenti'}. Se cambi nome o icona, cambiano anche lì. Se la archivi, lo storico resta.`),
+        : `Usata in ${uses} ${uses === 1 ? 'movimento' : 'movimenti'}. Se cambi nome o icona, cambiano anche lì. Se la archivi, lo storico resta.`, planned && ' La usa anche un movimento ricorrente.'),
       old && (old.archived || others) && secondary(old.archived ? 'Riattiva' : 'Archivia', async () => {
         await commit({ put: { categories: [{ ...old, archived: !old.archived }] } });
         toast(old.archived ? 'Categoria riattivata' : 'Categoria archiviata');
       }),
-      old && uses === 0 && (old.archived || others) && secondary('Elimina', async () => {
+      old && uses === 0 && !planned && (old.archived || others) && secondary('Elimina', async () => {
         if (!await ask('Eliminare la categoria?', `“${old.name}” non è usata in nessun movimento.`, 'Elimina')) return false;
         return commit({ del: { categories: [old.id] } });
       })),
@@ -310,8 +434,8 @@ function viewCategories() {
 function exportBackup() {
   return guard(async () => {
     const at = now();
-    const { accounts, categories, transactions, meta } = data;
-    const text = await L.createBackup({ accounts, categories, transactions,
+    const { accounts, categories, transactions, recurring, meta } = data;
+    const text = await L.createBackup({ accounts, categories, transactions, recurring,
       settings: { theme: meta.theme || 'auto', reminderDays: meta.reminderDays || 14 } }, at);
     const stamp = `${today()}-${new Date(at).toTimeString().slice(0, 5).replace(':', '')}`;
     const file = new File([text], `finanze-backup-${stamp}.json`, { type: 'application/json' });
@@ -342,7 +466,7 @@ function importBackup() {
       return;
     }
     const when = new Date(b.exportedAt);
-    const count = (d) => `${d.transactions.length} movimenti, ${d.accounts.length} conti`;
+    const count = (d) => `${d.transactions.length} movimenti, ${d.recurring.length} ricorrenti, ${d.accounts.length} conti`;
     const ok = await ask('Ripristinare questo backup?',
       `Backup del ${L.formatDate(L.toISODate(when))}, ore ${when.toTimeString().slice(0, 5)}\n${count(b.data)}` +
       (data.accounts.length ? `\n\nSostituirà tutti i dati attuali (${count(data)}). Non si può annullare.` : ''), 'Ripristina');
@@ -397,7 +521,7 @@ function viewSummary() {
   const tile = (label, v, prev, cls) => h('div', { cls: 'card' }, h('span', { cls: 'small muted' }, label),
     h('b', { cls: `num ${cls}` }, euro(v)), h('span', { cls: 'small muted' }, delta(v - prev)));
   return [
-    monthNav(), ...notices(),
+    monthNav(), ...notices(), dueCard(),
     h('div', { cls: 'card' },
       h('span', { cls: 'small muted' }, isNow ? 'Saldo totale' : `Saldo al ${L.formatDate(end)}`),
       h('div', { cls: 'hero num' }, euro(L.totalBalance(balances)))),
@@ -557,8 +681,9 @@ function viewOther() {
         h('div', { cls: 'grow' }, h('div', {}, a.name), a.archived && h('div', { cls: 'small muted' }, 'Archiviato')),
         h('span', { cls: 'num' }, euro(balances.get(a.id))), h('span', { cls: 'muted' }, '›'))),
       h('button', { cls: 'row in', onclick: () => openAccount(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi conto')),
-    h('h2', {}, 'Categorie'),
-    h('div', { cls: 'card list' }, h('button', { cls: 'row', onclick: () => { tab = 'categorie'; render(); } }, h('span', { cls: 'ico' }, '🏷️'),
+    h('h2', {}, 'Organizza'),
+    h('div', { cls: 'card list' }, h('button', { cls: 'row', onclick: () => { tab = 'ricorrenti'; render(); } }, h('span', { cls: 'ico' }, '🗓️'),
+      h('div', { cls: 'grow' }, 'Movimenti ricorrenti'), h('span', { cls: 'muted' }, '›')), h('button', { cls: 'row', onclick: () => { tab = 'categorie'; render(); } }, h('span', { cls: 'ico' }, '🏷️'),
       h('div', { cls: 'grow' }, 'Gestisci categorie'), h('span', { cls: 'muted' }, '›'))),
     h('h2', {}, 'Backup'),
     h('div', { cls: 'card' },
@@ -615,7 +740,7 @@ function viewWelcome() {
   ];
 }
 
-const VIEWS = { riepilogo: viewSummary, movimenti: viewTransactions, altro: viewOther, categorie: viewCategories, cerca: viewSearch };
+const VIEWS = { riepilogo: viewSummary, movimenti: viewTransactions, altro: viewOther, categorie: viewCategories, cerca: viewSearch, ricorrenti: viewRecurring };
 
 const systemDark = matchMedia('(prefers-color-scheme: dark)');
 function applyTheme() {
@@ -632,12 +757,13 @@ function render() {
   const gate = inSafariTab() && !justTrying && !ready;
   const key = gate ? 'installa' : ready ? tab : 'benvenuto';
   const y = shown === key ? scrollY : 0;
-  $('#view').replaceChildren(...(gate ? viewInstall() : ready ? VIEWS[tab]() : viewWelcome()));
+  $('#view').replaceChildren(...(gate ? viewInstall() : ready ? VIEWS[tab]() : viewWelcome()).filter(Boolean));
   scrollTo(0, y);
   shown = key;
-  const item = (id, icon, text) => h('button', { 'aria-current': (tab === id || (id === 'altro' && tab === 'categorie') || (id === 'movimenti' && tab === 'cerca')) && 'page', onclick: () => { tab = id; render(); } }, h('span', {}, icon), text);
+  const item = (id, icon, text, count = 0) => h('button', { 'aria-label': count ? `${text} (${count} da confermare)` : null, 'aria-current': (tab === id || (id === 'altro' && ['categorie', 'ricorrenti'].includes(tab)) || (id === 'movimenti' && tab === 'cerca')) && 'page', onclick: () => { tab = id; render(); } }, h('span', {}, icon, count > 0 && h('i', { cls: 'badge' }, String(count))), text);
   $('#nav').hidden = !ready || gate;
-  $('#nav').replaceChildren(item('riepilogo', '📊', 'Riepilogo'), item('movimenti', '🧾', 'Movimenti'),
+  const due = L.dueRecurring(data.recurring, today()).length;
+  $('#nav').replaceChildren(item('riepilogo', '📊', 'Riepilogo', due), item('movimenti', '🧾', 'Movimenti'),
     h('button', { cls: 'add', onclick: () => openTransaction(null) }, h('span', {}, '+'), 'Aggiungi'), item('altro', '⚙️', 'Altro'));
 }
 
