@@ -1,0 +1,502 @@
+import * as L from './logic.js';
+import * as DB from './db.js';
+
+const $ = (s) => document.querySelector(s);
+const euro = L.formatEuro;
+const now = () => Date.now();
+const today = () => L.toISODate(new Date());
+
+/** Crea un elemento. I testi sono sempre inseriti come testo, mai come HTML. */
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'value') continue;
+    else el.setAttribute(k === 'cls' ? 'class' : k, v === true ? '' : v);
+  }
+  el.append(...children.flat().filter((c) => c != null && c !== false));
+  if (props.value != null) el.value = props.value;
+  return el;
+}
+
+let data = { accounts: [], categories: [], transactions: [], meta: {} };
+let tab = 'riepilogo';
+let month = today().slice(0, 7);
+let lastDay = today();
+let waitingWorker = null;
+
+/* ---------- Dati ---------- */
+
+async function reload() { data = await DB.loadAll(); }
+async function commit(changes) {
+  await DB.save({ ...changes, meta: { ...changes.meta, lastChangeAt: now() } });
+  await reload();
+  render();
+}
+async function setMeta(meta) { await DB.save({ meta }); Object.assign(data.meta, meta); render(); }
+const byId = (list, id) => list.find((x) => x.id === id);
+const sortedAccounts = () => [...data.accounts].sort((a, b) => a.createdAt - b.createdAt);
+const sortedCategories = () => [...data.categories].sort((a, b) => a.order - b.order);
+const accIcon = (a) => L.ACCOUNT_TYPES[a.type].icon;
+
+/* ---------- Messaggi ---------- */
+
+let toastTimer;
+function toast(text, action, fn) {
+  const t = $('#toast');
+  t.replaceChildren(h('span', {}, text), action ? h('button', { onclick: () => { t.classList.remove('on'); guard(fn); } }, action) : '');
+  t.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('on'), action ? 7000 : 2500);
+}
+async function guard(fn) {
+  try { await fn(); } catch (e) {
+    console.error(e);
+    await ask('Operazione non riuscita', e?.name === 'QuotaExceededError'
+      ? 'Lo spazio sul telefono è esaurito. Libera spazio e riprova.'
+      : 'I dati già salvati non sono stati modificati. Chiudi e riapri l’app, poi riprova.', 'Ho capito', null);
+  }
+}
+/** Finestra di conferma: restituisce true/false. */
+function ask(title, text, yes, no = 'Annulla') {
+  return new Promise((resolve) => {
+    let ok = false;
+    const d = h('dialog', { cls: 'ask', onclose: () => { d.remove(); resolve(ok); } },
+      h('b', {}, title), h('p', {}, text),
+      h('div', { cls: 'actions' },
+        no && h('button', { cls: 'btn', onclick: () => d.close() }, no),
+        h('button', { cls: 'btn main', onclick: () => { ok = true; d.close(); } }, yes)));
+    document.body.append(d);
+    d.showModal();
+  });
+}
+
+/* ---------- Pezzi riutilizzati ---------- */
+
+function sheet(title, extra, content, onsubmit) {
+  const error = h('div', { cls: 'error', role: 'alert' });
+  let busy = false;
+  const d = h('dialog', { cls: 'sheet', onclose: () => d.remove() },
+    h('form', { novalidate: true, onsubmit: async (e) => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true; error.textContent = '';
+      try {
+        const msg = await onsubmit();
+        if (msg) error.textContent = msg; else d.close();
+      } catch (err) { console.error(err); error.textContent = 'Salvataggio non riuscito. Riprova.'; }
+      busy = false;
+    } },
+    h('div', { cls: 'bar' }, h('button', { type: 'button', onclick: () => d.close() }, 'Annulla'),
+      h('b', {}, title), extra ? extra(() => d.close()) : h('span', { cls: 'ico' })),
+    ...content(error)));
+  document.body.append(d);
+  d.showModal();
+  return d;
+}
+const segmented = (options, current, onpick, label) => {
+  const el = h('div', { cls: 'seg', role: 'group', 'aria-label': label });
+  const draw = (cur) => el.replaceChildren(...options.map(([v, text]) =>
+    h('button', { type: 'button', 'aria-pressed': String(v === cur), onclick: () => { draw(v); onpick(v); } }, text)));
+  draw(current);
+  return el;
+};
+const select = (label, items, value, onpick) => h('label', { cls: 'field' }, h('span', {}, label),
+  h('select', { cls: 'input', 'aria-label': label, value, onchange: (e) => onpick(e.target.value) },
+    items.map(([v, text]) => h('option', { value: v, ...(v === value && { selected: true }) }, text))
+      .map((o, i) => { o.value = items[i][0]; return o; })));
+function dateField(value, onpick) {
+  const text = h('span', { cls: 'num' }, L.formatDate(value));
+  return h('div', { cls: 'field' }, h('span', {}, 'Data'), h('div', { cls: 'date' }, text,
+    h('input', { type: 'date', 'aria-label': 'Data', max: today(), value,
+      onclick: (e) => { try { e.target.showPicker(); } catch { /* si apre da solo */ } },
+      onchange: (e) => { if (!e.target.value) e.target.value = value; value = e.target.value; text.textContent = L.formatDate(value); onpick(value); } })));
+}
+
+/* ---------- Nuovo movimento ---------- */
+
+function openTransaction(old) {
+  const m = data.meta;
+  const usable = (a) => !a.archived || a.id === old?.accountId || a.id === old?.toAccountId;
+  const accounts = sortedAccounts().filter(usable);
+  const first = byId(accounts, m.lastAccountId)?.id || accounts[0].id;
+  const t = old ? { ...old } : {
+    id: crypto.randomUUID(), type: 'spesa', date: today(), accountId: first, toAccountId: null, categoryId: null, note: '', createdAt: now(),
+  };
+  const amount = h('input', { inputmode: 'none', autocomplete: 'off', placeholder: '0,00', 'aria-label': 'Importo in euro', autofocus: true,
+    value: old ? L.centsToInput(old.amountCents) : '',
+    oninput: (e) => { e.target.value = e.target.value.replace('.', ',').replace(/[^\d,]/g, ''); fit(); } });
+  const fit = () => { amount.style.width = `${Math.max(4, amount.value.length) + 0.3}ch`; };
+  fit();
+  const note = h('input', { cls: 'input note', placeholder: 'Nota (facoltativa)', 'aria-label': 'Nota', maxlength: 200,
+    enterkeyhint: 'done', autocomplete: 'off', value: t.note });
+  const body = h('div');
+  let fresh = Boolean(old); // in modifica, il primo tasto sostituisce l'importo
+
+  const drawBody = () => {
+    const options = accounts.map((a) => [a.id, `${accIcon(a)} ${a.name}`]);
+    const pickAccount = (label, key) => select(label, options, t[key], (v) => { t[key] = v; });
+    const date = dateField(t.date, (v) => { t.date = v; });
+    if (t.type === 'trasferimento') {
+      if (!t.toAccountId || t.toAccountId === t.accountId) t.toAccountId = accounts.find((a) => a.id !== t.accountId)?.id;
+      body.replaceChildren(
+        h('div', { cls: 'two' }, pickAccount('Da', 'accountId'), pickAccount('A', 'toAccountId')), date,
+        h('p', { cls: 'small muted field' }, 'Per ricaricare la prepagata o prelevare contanti. Non conta come spesa: registra a parte l’eventuale commissione.'));
+      return;
+    }
+    const cats = h('div', { cls: 'cats', role: 'group', 'aria-label': 'Categoria' });
+    const drawCats = () => cats.replaceChildren(...sortedCategories()
+      .filter((c) => c.kind === t.type && (!c.archived || c.id === old?.categoryId))
+      .map((c) => h('button', { type: 'button', 'aria-pressed': String(c.id === t.categoryId),
+        onclick: () => { t.categoryId = c.id; drawCats(); } }, h('span', {}, c.icon), c.name)));
+    drawCats();
+    body.replaceChildren(h('div', { cls: 'two compact' }, pickAccount('Conto', 'accountId'), date), cats);
+  };
+  drawBody();
+
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', ',', '0', 'back'];
+  sheet(old ? 'Modifica' : 'Nuovo movimento',
+    old && ((close) => h('button', { type: 'button', cls: 'bad', onclick: () => guard(async () => {
+      close();
+      await commit({ del: { transactions: [old.id] } });
+      toast('Movimento eliminato', 'Annulla', () => commit({ put: { transactions: [old] } }));
+    }) }, 'Elimina')),
+    (error) => [
+      segmented([['spesa', 'Spesa'], ['entrata', 'Entrata'], ['trasferimento', 'Trasferim.']], t.type,
+        (v) => { t.type = v; error.textContent = ''; drawBody(); }, 'Tipo di movimento'),
+      h('label', { cls: 'amount' }, amount, '€'),
+      h('div', { cls: 'scroll' }, body, h('div', { cls: 'field' }, note)),
+      error,
+      h('div', { cls: 'pad' }, keys.map((k) => h('button', { type: 'button', 'aria-label': k === 'back' ? 'Cancella cifra' : k === ',' ? 'Virgola' : k,
+        onclick: () => { amount.value = L.pressKey(fresh && k !== 'back' ? '' : amount.value, k); fresh = false; fit(); } }, k === 'back' ? '⌫' : k))),
+      h('button', { cls: 'btn main' }, 'Salva'),
+    ],
+    async () => {
+      const transfer = t.type === 'trasferimento';
+      const item = { ...t, amountCents: L.parseEuro(amount.value) ?? 0, note: note.value.trim(), updatedAt: now(),
+        categoryId: transfer ? null : t.categoryId, toAccountId: transfer ? t.toAccountId : null };
+      const err = L.validateTransaction(item, data.accounts, data.categories, today());
+      if (err) return err;
+      month = item.date.slice(0, 7);
+      await commit({ put: { transactions: [item] }, meta: old ? {} : { lastAccountId: item.accountId } });
+      const what = { spesa: 'Spesa', entrata: 'Entrata', trasferimento: 'Trasferimento' }[item.type];
+      toast(`${what} di ${euro(item.amountCents)} ${old ? 'aggiornat' : 'salvat'}${transfer ? 'o' : 'a'}`);
+      return null;
+    });
+}
+
+/* ---------- Conti ---------- */
+
+function balanceInput(cents) {
+  const input = h('input', { cls: 'input num', inputmode: 'decimal', placeholder: '0,00', autocomplete: 'off', value: cents ? L.centsToInput(cents) : '' });
+  const neg = h('input', { type: 'checkbox' });
+  neg.checked = cents < 0;
+  return {
+    input,
+    check: h('label', { cls: 'check small' }, neg, 'Il saldo è negativo'),
+    read: () => {
+      const v = input.value.trim() === '' ? 0 : L.parseEuro(input.value);
+      return v === null ? null : neg.checked && v ? -Math.abs(v) : v;
+    },
+  };
+}
+
+function openAccount(old) {
+  let type = old?.type || 'corrente';
+  const name = h('input', { cls: 'input', maxlength: 40, autocomplete: 'off', value: old?.name || '' });
+  const bal = balanceInput(old?.initialCents || 0);
+  const used = old && data.transactions.some((t) => t.accountId === old.id || t.toAccountId === old.id);
+  const balance = old && L.accountBalances(data.accounts, data.transactions).get(old.id);
+  const canHide = old && (old.archived || (balance === 0 && data.accounts.filter((a) => !a.archived).length > 1));
+  const lastOne = old && data.accounts.filter((a) => !a.archived && a.id !== old.id).length === 0;
+  const secondary = (text, fn) => (close) => h('button', { type: 'button', cls: 'btn', onclick: () => guard(async () => { if (await fn() !== false) close(); }) }, text);
+  let closeSheet = () => {};
+  const d = sheet(old ? 'Modifica conto' : 'Nuovo conto', null, (error) => [
+    h('div', { cls: 'scroll' },
+      h('label', { cls: 'field' }, h('span', {}, 'Nome'), name),
+      select('Tipo', Object.entries(L.ACCOUNT_TYPES).map(([k, v]) => [k, `${v.icon} ${v.label}`]), type, (v) => { type = v; }),
+      h('label', { cls: 'field' }, h('span', {}, 'Saldo iniziale (prima dei movimenti registrati)'), bal.input), bal.check,
+      old && h('p', { cls: 'small muted field' }, `Saldo attuale: ${euro(balance)}. Cambiando il saldo iniziale, cambia della stessa cifra.`),
+      canHide && secondary(old.archived ? 'Riattiva conto' : 'Archivia conto', () => commit({ put: { accounts: [{ ...old, archived: !old.archived }] } }))(() => closeSheet()),
+      old && !used && !lastOne && secondary('Elimina conto', async () => {
+        if (!await ask('Eliminare il conto?', `“${old.name}” non ha movimenti.`, 'Elimina')) return false;
+        return commit({ del: { accounts: [old.id] } });
+      })(() => closeSheet()),
+      old && !old.archived && balance !== 0 && h('p', { cls: 'small muted field' }, 'Per archiviarlo, porta prima il saldo a zero con un trasferimento.')),
+    error, h('button', { cls: 'btn main' }, 'Salva'),
+  ], async () => {
+    if (!name.value.trim()) return 'Scrivi un nome per il conto.';
+    const initialCents = bal.read();
+    if (initialCents === null) return 'Importo non valido. Esempio: 1.234,56';
+    await commit({ put: { accounts: [{ id: crypto.randomUUID(), createdAt: now(), archived: false, ...old, name: name.value.trim(), type, initialCents }] } });
+    toast('Conto salvato');
+    return null;
+  });
+  closeSheet = () => d.close();
+}
+
+/* ---------- Backup ---------- */
+
+function exportBackup() {
+  return guard(async () => {
+    const at = now();
+    const { accounts, categories, transactions, meta } = data;
+    const text = await L.createBackup({ accounts, categories, transactions,
+      settings: { theme: meta.theme || 'auto', reminderDays: meta.reminderDays || 14 } }, at);
+    const stamp = `${today()}-${new Date(at).toTimeString().slice(0, 5).replace(':', '')}`;
+    const file = new File([text], `finanze-backup-${stamp}.json`, { type: 'application/json' });
+    let done = false;
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); done = true; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    if (!done) {
+      const url = URL.createObjectURL(file);
+      const a = h('a', { href: url, download: file.name });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      if (!await ask('Hai salvato il file?', `Controlla di avere “${file.name}” prima di confermare.`, 'Sì, salvato', 'No')) return;
+    }
+    await setMeta({ lastBackupAt: at, snoozedUntil: 0 });
+    toast('Backup registrato');
+  });
+}
+
+function importBackup() {
+  const input = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: () => guard(async () => {
+    const file = input.files[0];
+    input.remove();
+    if (!file) return;
+    let b;
+    try { b = await L.readBackup(await file.text()); } catch (e) {
+      await ask('Backup non utilizzabile', `${e.message}\n\nI tuoi dati attuali non sono stati toccati.`, 'Ho capito', null);
+      return;
+    }
+    const when = new Date(b.exportedAt);
+    const count = (d) => `${d.transactions.length} movimenti, ${d.accounts.length} conti`;
+    const ok = await ask('Ripristinare questo backup?',
+      `Backup del ${L.formatDate(L.toISODate(when))}, ore ${when.toTimeString().slice(0, 5)}\n${count(b.data)}` +
+      (data.accounts.length ? `\n\nSostituirà tutti i dati attuali (${count(data)}). Non si può annullare.` : ''), 'Ripristina');
+    if (!ok) return;
+    const s = b.data.settings;
+    await DB.replaceAll(b.data, {
+      theme: ['auto', 'chiaro', 'scuro'].includes(s.theme) ? s.theme : 'auto',
+      reminderDays: [7, 14, 30].includes(s.reminderDays) ? s.reminderDays : 14,
+      lastBackupAt: b.exportedAt, lastChangeAt: b.exportedAt, firstUseAt: data.meta.firstUseAt || now(), snoozedUntil: 0, lastAccountId: null,
+    });
+    navigator.storage?.persist?.();
+    await reload();
+    tab = 'riepilogo';
+    render();
+    toast('Backup ripristinato');
+  }) });
+  document.body.append(input);
+  input.click();
+}
+
+/* ---------- Schermate ---------- */
+
+function monthNav() {
+  const go = (n) => () => { month = L.addMonths(month, n); render(); };
+  return h('div', { cls: 'month' },
+    h('button', { 'aria-label': 'Mese precedente', onclick: go(-1) }, '‹'),
+    h('h1', {}, L.monthLabel(month)),
+    h('button', { 'aria-label': 'Mese successivo', disabled: month >= today().slice(0, 7), onclick: go(1) }, '›'));
+}
+
+function notices() {
+  const list = [];
+  if (waitingWorker) list.push(h('div', { cls: 'card notice' }, h('b', {}, 'È pronta una nuova versione'),
+    h('div', { cls: 'actions' }, h('button', { cls: 'btn main', onclick: () => waitingWorker.postMessage('aggiorna') }, 'Aggiorna ora'))));
+  if (L.needsBackup({ ...data.meta, days: data.meta.reminderDays }, now())) {
+    const last = data.meta.lastBackupAt;
+    list.push(h('div', { cls: 'card notice' }, h('b', {}, '⚠️ È ora di fare un backup'),
+      h('p', { cls: 'small' }, last ? `L’ultimo è del ${L.formatDate(L.toISODate(new Date(last)))}.` : 'Non ne hai ancora fatto uno: i dati esistono solo su questo telefono.'),
+      h('div', { cls: 'actions' },
+        h('button', { cls: 'btn', onclick: () => guard(() => setMeta({ snoozedUntil: now() + L.DAY })) }, 'Domani'),
+        h('button', { cls: 'btn main', onclick: exportBackup }, 'Fai backup'))));
+  }
+  return list;
+}
+
+function viewSummary() {
+  const isNow = month === today().slice(0, 7);
+  const end = `${month}-${L.daysInMonth(month)}`;
+  const balances = L.accountBalances(data.accounts, data.transactions, isNow ? null : end);
+  const c = L.compareMonths(data.transactions, month, today());
+  const delta = (v) => (v === 0 ? 'come' : `${euro(v, { plus: true })} su`) + ` ${c.label}`;
+  const tile = (label, v, prev, cls) => h('div', { cls: 'card' }, h('span', { cls: 'small muted' }, label),
+    h('b', { cls: `num ${cls}` }, euro(v)), h('span', { cls: 'small muted' }, delta(v - prev)));
+  return [
+    monthNav(), ...notices(),
+    h('div', { cls: 'card' },
+      h('span', { cls: 'small muted' }, isNow ? 'Saldo totale' : `Saldo al ${L.formatDate(end)}`),
+      h('div', { cls: 'hero num' }, euro(L.totalBalance(balances)))),
+    h('div', { cls: 'card list' }, sortedAccounts().filter((a) => !a.archived || balances.get(a.id) !== 0).map((a) =>
+      h('div', { cls: 'row' }, h('span', { cls: 'ico' }, accIcon(a)), h('div', { cls: 'grow' }, h('div', {}, a.name)),
+        h('span', { cls: `num ${balances.get(a.id) < 0 ? 'bad' : ''}` }, euro(balances.get(a.id)))))),
+    h('div', { cls: 'tiles' },
+      tile('Entrate', c.current.income, c.previous.income, 'in'), tile('Spese', c.current.expense, c.previous.expense, '')),
+    h('div', { cls: 'card bar' }, h('span', {}, 'Entrate meno spese'), h('b', { cls: 'num' }, euro(c.current.net, { plus: true }))),
+    h('h2', {}, 'Spese per categoria'),
+    h('div', { cls: 'card' }, c.categories.length ? c.categories.map((x) => {
+      const k = byId(data.categories, x.id);
+      const share = c.current.expense ? Math.round((x.cents * 100) / c.current.expense) : 0;
+      const bar = h('progress', { max: c.categories[0].cents || 1, 'aria-label': `${k.name}: ${share}% delle spese` });
+      bar.value = x.cents;
+      return h('div', { cls: 'catrow' },
+        h('div', { cls: 'top' }, h('span', {}, `${k.icon} ${k.name}`), h('b', { cls: 'num' }, euro(x.cents))), bar,
+        h('div', { cls: 'sub small muted' }, h('span', {}, `${share}%`), h('span', {}, delta(x.cents - x.prevCents))));
+    }) : h('div', { cls: 'empty' }, 'Nessuna spesa in questo mese.')),
+  ];
+}
+
+function viewTransactions() {
+  const list = L.sortTransactions(data.transactions.filter((t) => t.date.startsWith(month)));
+  const out = [monthNav()];
+  let day = null, box = null;
+  for (const t of list) {
+    if (t.date !== day) {
+      day = t.date;
+      box = h('div', { cls: 'card list' });
+      out.push(h('h2', {}, L.formatDate(day) + (day === today() ? ' · oggi' : '')), box);
+    }
+    const acc = byId(data.accounts, t.accountId).name;
+    const c = byId(data.categories, t.categoryId);
+    const transfer = t.type === 'trasferimento';
+    const place = transfer ? `${acc} → ${byId(data.accounts, t.toAccountId).name}` : acc;
+    box.append(h('button', { cls: 'row', onclick: () => openTransaction(t) },
+      h('span', { cls: 'ico' }, transfer ? '🔄' : c.icon),
+      h('div', { cls: 'grow' }, h('div', {}, transfer ? 'Trasferimento' : c.name),
+        h('div', { cls: 'small muted' }, t.note ? `${place} · ${t.note}` : place)),
+      h('span', { cls: `num ${t.type === 'entrata' ? 'in' : transfer ? 'muted' : ''}` },
+        transfer ? euro(t.amountCents) : euro(t.type === 'spesa' ? -t.amountCents : t.amountCents, { plus: true }))));
+  }
+  if (!list.length) out.push(h('div', { cls: 'empty' }, 'Nessun movimento in questo mese. Tocca + per aggiungerne uno.'));
+  return out;
+}
+
+function viewOther() {
+  const m = data.meta;
+  const balances = L.accountBalances(data.accounts, data.transactions);
+  return [
+    h('h1', {}, 'Altro'),
+    h('h2', {}, 'Conti'),
+    h('div', { cls: 'card list' },
+      sortedAccounts().map((a) => h('button', { cls: 'row', onclick: () => openAccount(a) }, h('span', { cls: 'ico' }, accIcon(a)),
+        h('div', { cls: 'grow' }, h('div', {}, a.name), a.archived && h('div', { cls: 'small muted' }, 'Archiviato')),
+        h('span', { cls: 'num' }, euro(balances.get(a.id))), h('span', { cls: 'muted' }, '›'))),
+      h('button', { cls: 'row in', onclick: () => openAccount(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi conto')),
+    h('h2', {}, 'Backup'),
+    h('div', { cls: 'card' },
+      h('p', {}, m.lastBackupAt ? `Ultimo backup: ${L.formatDate(L.toISODate(new Date(m.lastBackupAt)))}` : 'Nessun backup ancora.'),
+      h('p', { cls: 'small muted' }, 'Il file contiene tutti i tuoi dati e non ha password: conservalo in un posto sicuro.'),
+      h('div', { cls: 'actions' }, h('button', { cls: 'btn', onclick: importBackup }, 'Ripristina'),
+        h('button', { cls: 'btn main', onclick: exportBackup }, 'Fai backup')),
+      h('div', { cls: 'field' }, h('span', {}, 'Promemoria ogni'),
+        segmented([[7, '7 giorni'], [14, '14 giorni'], [30, '30 giorni']], m.reminderDays || 14, (v) => guard(() => setMeta({ reminderDays: v })), 'Promemoria backup'))),
+    h('h2', {}, 'Aspetto'),
+    segmented([['auto', 'Automatico'], ['chiaro', 'Chiaro'], ['scuro', 'Scuro']], m.theme || 'auto', (v) => guard(() => setMeta({ theme: v })), 'Tema'),
+    h('p', { cls: 'small muted empty' }, `Finanze ${L.APP_VERSION} · I dati restano su questo telefono.`),
+  ];
+}
+
+/** Aperta in Safari su iPhone: i dati inseriti qui NON passerebbero nell'app installata. */
+const inSafariTab = () => 'standalone' in navigator && !navigator.standalone && navigator.maxTouchPoints > 1;
+let justTrying = false;
+
+function viewInstall() {
+  return [
+    h('h1', {}, 'Prima installa l’app'),
+    h('div', { cls: 'card' },
+      h('p', {}, '1. Tocca il pulsante Condividi di Safari (il quadrato con la freccia; se non lo vedi, tocca prima •••).'),
+      h('p', { cls: 'field' }, '2. Scegli “Aggiungi alla schermata Home”. Se compare “Apri come app web”, lascialo attivo.'),
+      h('p', { cls: 'field' }, '3. Chiudi Safari e apri Finanze dalla nuova icona.')),
+    h('p', { cls: 'small muted card' }, 'Safari e l’app installata hanno archivi separati: quello che inserisci qui non comparirebbe nell’app.'),
+    h('button', { cls: 'btn wide', onclick: () => { justTrying = true; render(); } }, 'Continua qui solo per provare'),
+  ];
+}
+
+function viewWelcome() {
+  const error = h('div', { cls: 'error', role: 'alert' });
+  const rows = Object.entries(L.ACCOUNT_TYPES).map(([type, { label, icon }]) => ({ type, label, icon, bal: balanceInput(0) }));
+  let busy = false;
+  return [
+    h('h1', {}, 'Benvenuto in Finanze'),
+    h('p', { cls: 'muted' }, 'Quanto c’è adesso in ogni conto? Potrai correggere più avanti.'),
+    h('form', { novalidate: true, onsubmit: (e) => {
+      e.preventDefault();
+      if (busy) return;
+      const at = now();
+      const accounts = rows.map((r, i) => ({ id: crypto.randomUUID(), name: r.label, type: r.type, initialCents: r.bal.read(), archived: false, createdAt: at + i }));
+      if (accounts.some((a) => a.initialCents === null)) { error.textContent = 'Un importo non è valido. Esempio: 1.234,56'; return; }
+      busy = true;
+      guard(async () => {
+        navigator.storage?.persist?.(); // chiede al telefono di non eliminare i dati per fare spazio
+        await commit({ put: { accounts, categories: L.DEFAULT_CATEGORIES.map((c, order) => ({ ...c, order })) }, meta: { firstUseAt: at } });
+      }).finally(() => { busy = false; });
+    } },
+    rows.map((r) => h('div', { cls: 'card' }, h('label', {}, h('b', {}, `${r.icon} ${r.label}`), h('div', { cls: 'field' }, r.bal.input)), r.type === 'corrente' && r.bal.check)),
+    error, h('button', { cls: 'btn main wide' }, 'Inizia')),
+    h('button', { cls: 'btn wide', onclick: importBackup }, 'Ho già un backup da ripristinare'),
+  ];
+}
+
+const VIEWS = { riepilogo: viewSummary, movimenti: viewTransactions, altro: viewOther };
+
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const t = data.meta.theme || 'auto';
+  const dark = t === 'scuro' || (t === 'auto' && systemDark.matches);
+  document.documentElement.dataset.theme = dark ? 'scuro' : 'chiaro';
+  $('meta[name=theme-color]').content = dark ? '#111412' : '#f4f5f3';
+}
+
+let shown = null;
+function render() {
+  applyTheme();
+  const ready = data.accounts.length > 0;
+  const gate = inSafariTab() && !justTrying && !ready;
+  const key = gate ? 'installa' : ready ? tab : 'benvenuto';
+  const y = shown === key ? scrollY : 0;
+  $('#view').replaceChildren(...(gate ? viewInstall() : ready ? VIEWS[tab]() : viewWelcome()));
+  scrollTo(0, y);
+  shown = key;
+  const item = (id, icon, text) => h('button', { 'aria-current': tab === id && 'page', onclick: () => { tab = id; render(); } }, h('span', {}, icon), text);
+  $('#nav').hidden = !ready || gate;
+  $('#nav').replaceChildren(item('riepilogo', '📊', 'Riepilogo'), item('movimenti', '🧾', 'Movimenti'),
+    h('button', { cls: 'add', onclick: () => openTransaction(null) }, h('span', {}, '+'), 'Aggiungi'), item('altro', '⚙️', 'Altro'));
+}
+
+/* ---------- Avvio ---------- */
+
+async function startWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) location.reload(); });
+  const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+  const check = () => { if (reg.waiting && navigator.serviceWorker.controller) { waitingWorker = reg.waiting; if (data.accounts.length) render(); } };
+  check();
+  const follow = () => reg.installing?.addEventListener('statechange', check);
+  follow();
+  reg.addEventListener('updatefound', follow);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+}
+
+systemDark.addEventListener('change', applyTheme);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || today() === lastDay) return;
+  if (month === lastDay.slice(0, 7)) month = today().slice(0, 7);
+  lastDay = today();
+  if (data.accounts.length) render();
+});
+
+try {
+  await reload();
+  render();
+} catch (e) {
+  console.error(e);
+  $('#view').replaceChildren(h('h1', {}, 'Archivio non disponibile'),
+    h('p', { cls: 'card' }, 'Chiudi del tutto l’app e riaprila. Se usi la navigazione privata, passa a quella normale. Non eliminare l’icona: cancelleresti i dati.'));
+}
+startWorker().catch((e) => console.error(e));

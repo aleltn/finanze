@@ -1,0 +1,222 @@
+// Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
+// Gli importi sono SEMPRE centesimi interi.
+
+export const APP_VERSION = '1.0.0';
+export const BACKUP_FORMAT = 1;
+export const BACKUP_APP = 'finanze-personali';
+export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
+
+export const ACCOUNT_TYPES = {
+  corrente: { label: 'Conto corrente', icon: '🏦' },
+  contanti: { label: 'Contanti', icon: '💶' },
+  prepagata: { label: 'Carta prepagata', icon: '💳' },
+};
+
+const cat = (id, name, icon, kind) => ({ id, name, icon, kind, archived: false });
+export const DEFAULT_CATEGORIES = [
+  cat('s-alimentari', 'Alimentari', '🛒', 'spesa'),
+  cat('s-ristoranti', 'Ristoranti', '🍕', 'spesa'),
+  cat('s-casa', 'Casa', '🏠', 'spesa'),
+  cat('s-bollette', 'Bollette', '💡', 'spesa'),
+  cat('s-trasporti', 'Trasporti', '🚌', 'spesa'),
+  cat('s-salute', 'Salute', '💊', 'spesa'),
+  cat('s-svago', 'Svago', '🎬', 'spesa'),
+  cat('s-vestiti', 'Vestiti', '👕', 'spesa'),
+  cat('s-abbonamenti', 'Abbonamenti', '🔁', 'spesa'),
+  cat('s-regali', 'Regali', '🎁', 'spesa'),
+  cat('s-commissioni', 'Commissioni', '🧾', 'spesa'),
+  cat('s-altro', 'Altro', '📦', 'spesa'),
+  cat('e-stipendio', 'Stipendio', '💼', 'entrata'),
+  cat('e-rimborsi', 'Rimborsi', '↩️', 'entrata'),
+  cat('e-regali', 'Regali', '🎁', 'entrata'),
+  cat('e-altro', 'Altro', '➕', 'entrata'),
+];
+
+/* ---------- Importi ---------- */
+
+/** "1.234,56" -> 123456. Restituisce null se il testo non è un importo valido. */
+export function parseEuro(text) {
+  let s = String(text ?? '').replace(/[\s€\u00a0]/g, '').replace(/^\u2212/, '-');
+  let sign = 1;
+  if (/^[+-]/.test(s)) { if (s[0] === '-') sign = -1; s = s.slice(1); }
+  if (!s.includes(',') && /^\d+\.\d{1,2}$/.test(s)) s = s.replace('.', ','); // tastiera non italiana
+  const m = /^(\d+|\d{1,3}(?:\.\d{3})+)?(?:,(\d{0,2}))?$/.exec(s);
+  if (!m || (!m[1] && !m[2])) return null;
+  const cents = Number((m[1] || '0').replace(/\./g, '') + (m[2] || '').padEnd(2, '0'));
+  if (cents > MAX_CENTS) return null;
+  return cents === 0 ? 0 : sign * cents;
+}
+
+const group = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+
+/** 123456 -> "1.234,56 €" */
+export function formatEuro(cents, { plus = false } = {}) {
+  const a = Math.abs(cents);
+  const sign = cents < 0 ? '−' : plus && cents > 0 ? '+' : '';
+  return `${sign}${group(Math.trunc(a / 100))},${String(a % 100).padStart(2, '0')}\u00a0€`;
+}
+
+/** 123456 -> "1234,56" (per i campi modificabili) */
+export const centsToInput = (c) =>
+  `${Math.trunc(Math.abs(c) / 100)},${String(Math.abs(c) % 100).padStart(2, '0')}`;
+
+/** Effetto di un tasto del tastierino sull'importo digitato. */
+export function pressKey(value, key) {
+  if (key === 'back') return value.slice(0, -1);
+  if (key === ',') return value.includes(',') ? value : (value || '0') + ',';
+  if (value === '0') value = '';
+  const [int, dec] = value.split(',');
+  if (dec !== undefined ? dec.length >= 2 : int.length >= 9) return value;
+  return value + key;
+}
+
+/* ---------- Date (testo AAAA-MM-GG, senza fusi orari) ---------- */
+
+const pad = (n) => String(n).padStart(2, '0');
+export const toISODate = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+export const formatDate = (iso) => iso.split('-').reverse().join('/');
+export const daysInMonth = (ym) => {
+  const [y, m] = ym.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+};
+export function isValidDate(iso) {
+  const m = typeof iso === 'string' && /^(\d{4})-(\d\d)-(\d\d)$/.exec(iso);
+  if (!m || +m[1] < 1900 || +m[2] < 1 || +m[2] > 12) return false;
+  return +m[3] >= 1 && +m[3] <= daysInMonth(iso.slice(0, 7));
+}
+export function addMonths(ym, n) {
+  const [y, m] = ym.split('-').map(Number);
+  const t = y * 12 + (m - 1) + n;
+  return `${Math.floor(t / 12)}-${pad((t % 12) + 1)}`;
+}
+const MONTHS = ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio',
+  'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'];
+export const monthName = (ym) => MONTHS[Number(ym.slice(5)) - 1];
+export const monthLabel = (ym) => `${monthName(ym)} ${ym.slice(0, 4)}`;
+
+/* ---------- Movimenti ---------- */
+
+/** Controlla un movimento; restituisce il messaggio d'errore oppure null. */
+export function validateTransaction(t, accounts, categories, today = null) {
+  const acc = (id) => accounts.some((a) => a.id === id);
+  if (!['spesa', 'entrata', 'trasferimento'].includes(t.type)) return 'Tipo di movimento non valido.';
+  if (!Number.isSafeInteger(t.amountCents) || t.amountCents <= 0) return 'Inserisci un importo maggiore di zero.';
+  if (t.amountCents > MAX_CENTS) return 'Importo troppo grande.';
+  if (!isValidDate(t.date)) return 'Data non valida.';
+  if (today && t.date > today) return 'La data non può essere nel futuro.';
+  if (!acc(t.accountId)) return 'Scegli il conto.';
+  if (t.type === 'trasferimento') {
+    if (!acc(t.toAccountId)) return 'Scegli il conto di destinazione.';
+    if (t.toAccountId === t.accountId) return 'Scegli due conti diversi.';
+  } else if (!categories.some((c) => c.id === t.categoryId && c.kind === t.type)) {
+    return 'Scegli una categoria.';
+  }
+  return null;
+}
+
+/** Saldo di ogni conto (Map id -> centesimi), eventualmente fino a una certa data inclusa. */
+export function accountBalances(accounts, transactions, upTo = null) {
+  const b = new Map(accounts.map((a) => [a.id, a.initialCents]));
+  const add = (id, c) => b.set(id, b.get(id) + c);
+  for (const t of transactions) {
+    if (upTo && t.date > upTo) continue;
+    add(t.accountId, t.type === 'entrata' ? t.amountCents : -t.amountCents);
+    if (t.type === 'trasferimento') add(t.toAccountId, t.amountCents);
+  }
+  return b;
+}
+export const totalBalance = (balances) => [...balances.values()].reduce((s, c) => s + c, 0);
+
+/** Entrate, spese e spese per categoria nel mese; i trasferimenti sono esclusi. */
+export function monthSummary(transactions, ym, upToDay = 31) {
+  const r = { income: 0, expense: 0, net: 0, byCategory: new Map() };
+  for (const t of transactions) {
+    if (t.date.slice(0, 7) !== ym || Number(t.date.slice(8)) > upToDay) continue;
+    if (t.type === 'entrata') r.income += t.amountCents;
+    if (t.type === 'spesa') {
+      r.expense += t.amountCents;
+      r.byCategory.set(t.categoryId, (r.byCategory.get(t.categoryId) || 0) + t.amountCents);
+    }
+  }
+  r.net = r.income - r.expense;
+  return r;
+}
+
+/** Mese scelto e mese precedente. Se il mese è in corso si confronta lo stesso periodo (1–oggi). */
+export function compareMonths(transactions, ym, today) {
+  const prev = addMonths(ym, -1);
+  const day = Number(today.slice(8));
+  const partial = ym === today.slice(0, 7) && day < daysInMonth(ym) && day < daysInMonth(prev);
+  const current = monthSummary(transactions, ym);
+  const previous = monthSummary(transactions, prev, partial ? day : 31);
+  const ids = new Set([...current.byCategory.keys(), ...previous.byCategory.keys()]);
+  const categories = [...ids].map((id) => ({
+    id, cents: current.byCategory.get(id) || 0, prevCents: previous.byCategory.get(id) || 0,
+  })).sort((a, b) => b.cents - a.cents || b.prevCents - a.prevCents);
+  const name = monthName(prev);
+  const label = !partial ? name : day === 1 ? `1 ${name}` : `1–${day} ${name}`;
+  return { current, previous, categories, label };
+}
+
+/** Movimenti dal più recente. */
+export const sortTransactions = (list) =>
+  [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt - a.createdAt));
+
+/* ---------- Backup ---------- */
+
+async function checksum(data) {
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function createBackup({ accounts, categories, transactions, settings }, now) {
+  const data = { accounts, categories, transactions, settings };
+  return JSON.stringify({
+    app: BACKUP_APP, format: BACKUP_FORMAT, appVersion: APP_VERSION, exportedAt: now,
+    checksum: await checksum(data), data,
+  }, null, 1);
+}
+
+/** Legge e controlla TUTTO il file. Se qualcosa non va lancia un errore: nessun dato viene toccato. */
+export async function readBackup(text) {
+  const bad = (why) => { throw new Error(why); };
+  const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
+  const str = (x) => typeof x === 'string' && x.length > 0;
+  let f;
+  try { f = JSON.parse(text); } catch { bad('Il file non è un backup leggibile: è incompleto o di un altro tipo.'); }
+  if (!isObj(f) || f.app !== BACKUP_APP) bad('Questo file non è un backup di Finanze.');
+  if (!Number.isInteger(f.format) || f.format < 1) bad('Versione del backup non riconosciuta.');
+  if (f.format > BACKUP_FORMAT) bad('Il backup viene da una versione più recente: aggiorna prima l’app.');
+  const d = f.data;
+  if (!isObj(d) || !isObj(d.settings) || !Number.isSafeInteger(f.exportedAt)) bad('Il backup è incompleto.');
+  if (f.checksum !== await checksum(d)) bad('Il backup è danneggiato o è stato modificato.');
+  for (const k of ['accounts', 'categories', 'transactions']) {
+    if (!Array.isArray(d[k]) || !d[k].every((x) => isObj(x) && str(x.id))) bad('Il backup è incompleto.');
+    if (new Set(d[k].map((x) => x.id)).size !== d[k].length) bad('Il backup contiene elementi doppi.');
+  }
+  if (!d.accounts.length) bad('Il backup non contiene conti.');
+  for (const a of d.accounts) {
+    if (!str(a.name) || !Object.hasOwn(ACCOUNT_TYPES, a.type) || !Number.isSafeInteger(a.initialCents)) {
+      bad('Il backup contiene un conto non valido.');
+    }
+  }
+  for (const c of d.categories) {
+    if (!str(c.name) || !['spesa', 'entrata'].includes(c.kind)) bad('Il backup contiene una categoria non valida.');
+  }
+  for (const t of d.transactions) {
+    const err = validateTransaction(t, d.accounts, d.categories);
+    if (err || typeof t.note !== 'string' || !Number.isSafeInteger(t.createdAt)) {
+      bad(`Il backup contiene un movimento non valido. ${err || ''}`.trim());
+    }
+  }
+  return { data: d, exportedAt: f.exportedAt };
+}
+
+export const DAY = 86_400_000;
+/** true se ci sono modifiche non salvate in un backup da almeno `days` giorni. */
+export function needsBackup({ lastBackupAt, lastChangeAt, firstUseAt, snoozedUntil = 0, days = 14 }, now) {
+  if (!lastChangeAt || now < snoozedUntil) return false;
+  if (lastBackupAt && lastChangeAt <= lastBackupAt) return false;
+  return now - (lastBackupAt || firstUseAt || lastChangeAt) >= days * DAY;
+}
