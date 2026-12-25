@@ -1,7 +1,7 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 export const BACKUP_FORMAT = 1;
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
@@ -161,6 +161,29 @@ export function compareMonths(transactions, ym, today) {
 /** Movimenti dal più recente. */
 export const sortTransactions = (list) =>
   [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt - a.createdAt));
+
+/* ---------- Categorie ---------- */
+
+/** Controlla nome e icona; restituisce il messaggio d'errore oppure null. */
+export function validateCategory(c, categories) {
+  if (!c.name) return 'Scrivi un nome per la categoria.';
+  if (!c.icon) return 'Scegli un’icona.';
+  const same = (x) => x.id !== c.id && x.kind === c.kind && x.name.toLocaleLowerCase('it') === c.name.toLocaleLowerCase('it');
+  const twin = categories.find(same);
+  if (twin) return twin.archived ? 'Esiste già tra le archiviate: puoi riattivarla.' : 'Esiste già una categoria con questo nome.';
+  return null;
+}
+
+/** Categorie da salvare per spostare `id` di un posto più in alto (vuoto se è già la prima). */
+export function moveCategoryUp(categories, id) {
+  const c = categories.find((x) => x.id === id);
+  const before = categories.filter((x) => x.kind === c.kind && !x.archived && x.order < c.order)
+    .sort((a, b) => b.order - a.order)[0];
+  return before ? [{ ...c, order: before.order }, { ...before, order: c.order }] : [];
+}
+
+/** Il primo simbolo del testo, contando come uno solo anche le emoji composte. */
+export const firstSymbol = (text) => [...new Intl.Segmenter('it').segment(text.trim())][0]?.segment || '';
 
 /* ---------- Backup ---------- */
 

@@ -78,7 +78,7 @@ function sheet(title, extra, content, onsubmit) {
   const error = h('div', { cls: 'error', role: 'alert' });
   let busy = false;
   const d = h('dialog', { cls: 'sheet', onclose: () => d.remove() },
-    h('form', { novalidate: true, onsubmit: async (e) => {
+    h('form', { novalidate: true, oninput: () => { error.textContent = ''; }, onsubmit: async (e) => {
       e.preventDefault();
       if (busy) return;
       busy = true; error.textContent = '';
@@ -160,7 +160,11 @@ function openTransaction(old) {
     old && ((close) => h('button', { type: 'button', cls: 'bad', onclick: () => guard(async () => {
       close();
       await commit({ del: { transactions: [old.id] } });
-      toast('Movimento eliminato', 'Annulla', () => commit({ put: { transactions: [old] } }));
+      toast('Movimento eliminato', 'Annulla', () => {
+        // Nel frattempo conto o categoria potrebbero essere stati eliminati
+        if (L.validateTransaction(old, data.accounts, data.categories)) return toast('Non si può annullare: conto o categoria non esistono più');
+        return commit({ put: { transactions: [old] } });
+      });
     }) }, 'Elimina')),
     (error) => [
       segmented([['spesa', 'Spesa'], ['entrata', 'Entrata'], ['trasferimento', 'Trasferim.']], t.type,
@@ -234,6 +238,71 @@ function openAccount(old) {
     return null;
   });
   closeSheet = () => d.close();
+}
+
+/* ---------- Categorie ---------- */
+
+const ICONS = [...'🛒🍕☕🍺🏠💡💧🔥📱💻📺🚌🚗⛽🚲🚆🛵💊🦷🏥💇🧘⚽🎬🎮🎵📚🎓👶🐶🐱👕👟💄🎁🎉🌴🧳🔧🪴🔁🧾🏦📦💼💰📈🎨'];
+let categoryKind = 'spesa';
+
+function openCategory(old) {
+  const c = old ? { ...old } : { id: crypto.randomUUID(), name: '', icon: '🏷️', kind: categoryKind, archived: false,
+    order: Math.max(-1, ...data.categories.map((x) => x.order)) + 1 };
+  const name = h('input', { cls: 'input', maxlength: 24, autocomplete: 'off', value: c.name });
+  const own = h('input', { cls: 'input', autocomplete: 'off', placeholder: 'Oppure scrivi un’emoji', 'aria-label': 'Altra emoji',
+    oninput: () => { const s = L.firstSymbol(own.value); if (s) { c.icon = s; draw(); } } });
+  const preview = h('div', { cls: 'preview', 'aria-hidden': 'true' });
+  const grid = h('div', { cls: 'icons', role: 'group', 'aria-label': 'Icona' });
+  const draw = () => {
+    preview.textContent = c.icon;
+    grid.replaceChildren(...ICONS.map((i) => h('button', { type: 'button', 'aria-pressed': String(i === c.icon),
+      onclick: () => { c.icon = i; own.value = ''; draw(); } }, i)));
+  };
+  draw();
+  const uses = data.transactions.filter((t) => t.categoryId === c.id).length;
+  const others = data.categories.some((x) => x.kind === c.kind && !x.archived && x.id !== c.id);
+  const secondary = (text, fn) => h('button', { type: 'button', cls: 'btn', onclick: () => guard(async () => { if (await fn() !== false) d.close(); }) }, text);
+  const d = sheet(old ? 'Modifica categoria' : `Nuova categoria di ${c.kind}`, null, (error) => [
+    h('div', { cls: 'scroll' }, preview,
+      h('label', { cls: 'field' }, h('span', {}, 'Nome'), name),
+      h('div', { cls: 'field' }, h('span', {}, 'Icona'), grid), h('div', { cls: 'field' }, own),
+      old && h('p', { cls: 'small muted field' }, uses === 0 ? 'Mai usata.'
+        : `Usata in ${uses} ${uses === 1 ? 'movimento' : 'movimenti'}. Se cambi nome o icona, cambiano anche lì. Se la archivi, lo storico resta.`),
+      old && (old.archived || others) && secondary(old.archived ? 'Riattiva' : 'Archivia', async () => {
+        await commit({ put: { categories: [{ ...old, archived: !old.archived }] } });
+        toast(old.archived ? 'Categoria riattivata' : 'Categoria archiviata');
+      }),
+      old && uses === 0 && (old.archived || others) && secondary('Elimina', async () => {
+        if (!await ask('Eliminare la categoria?', `“${old.name}” non è usata in nessun movimento.`, 'Elimina')) return false;
+        return commit({ del: { categories: [old.id] } });
+      })),
+    error, h('button', { cls: 'btn main' }, 'Salva'),
+  ], async () => {
+    c.name = name.value.trim().replace(/\s+/g, ' ');
+    const err = L.validateCategory(c, data.categories);
+    if (err) return err;
+    await commit({ put: { categories: [c] } });
+    toast('Categoria salvata');
+    return null;
+  });
+}
+
+function viewCategories() {
+  const all = sortedCategories().filter((c) => c.kind === categoryKind);
+  const active = all.filter((c) => !c.archived), archived = all.filter((c) => c.archived);
+  const row = (c, i) => h('div', { cls: 'row split' },
+    h('button', { cls: 'row', onclick: () => openCategory(c) }, h('span', { cls: 'ico' }, c.icon), h('div', { cls: 'grow' }, h('div', {}, c.name))),
+    i > 0 && h('button', { cls: 'up', 'aria-label': `Sposta su ${c.name}`,
+      onclick: () => guard(() => commit({ put: { categories: L.moveCategoryUp(data.categories, c.id) } })) }, '↑'));
+  return [
+    h('div', { cls: 'bar' }, h('button', { onclick: () => { tab = 'altro'; render(); } }, '‹ Altro')),
+    h('h1', {}, 'Categorie'),
+    h('div', { cls: 'field' }, segmented([['spesa', 'Spese'], ['entrata', 'Entrate']], categoryKind, (v) => { categoryKind = v; render(); }, 'Tipo di categoria')),
+    h('div', { cls: 'card list' }, active.map(row),
+      h('button', { cls: 'row in', onclick: () => openCategory(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi categoria')),
+    h('p', { cls: 'small muted field' }, 'Tocca una categoria per modificarla. Con ↑ la sposti più in alto anche in “Nuovo movimento”.'),
+    ...(archived.length ? [h('h2', {}, 'Archiviate'), h('div', { cls: 'card list' }, archived.map((c) => row(c, 0)))] : []),
+  ];
 }
 
 /* ---------- Backup ---------- */
@@ -387,6 +456,9 @@ function viewOther() {
         h('div', { cls: 'grow' }, h('div', {}, a.name), a.archived && h('div', { cls: 'small muted' }, 'Archiviato')),
         h('span', { cls: 'num' }, euro(balances.get(a.id))), h('span', { cls: 'muted' }, '›'))),
       h('button', { cls: 'row in', onclick: () => openAccount(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi conto')),
+    h('h2', {}, 'Categorie'),
+    h('div', { cls: 'card list' }, h('button', { cls: 'row', onclick: () => { tab = 'categorie'; render(); } }, h('span', { cls: 'ico' }, '🏷️'),
+      h('div', { cls: 'grow' }, 'Gestisci categorie'), h('span', { cls: 'muted' }, '›'))),
     h('h2', {}, 'Backup'),
     h('div', { cls: 'card' },
       h('p', {}, m.lastBackupAt ? `Ultimo backup: ${L.formatDate(L.toISODate(new Date(m.lastBackupAt)))}` : 'Nessun backup ancora.'),
@@ -442,7 +514,7 @@ function viewWelcome() {
   ];
 }
 
-const VIEWS = { riepilogo: viewSummary, movimenti: viewTransactions, altro: viewOther };
+const VIEWS = { riepilogo: viewSummary, movimenti: viewTransactions, altro: viewOther, categorie: viewCategories };
 
 const systemDark = matchMedia('(prefers-color-scheme: dark)');
 function applyTheme() {
@@ -462,7 +534,7 @@ function render() {
   $('#view').replaceChildren(...(gate ? viewInstall() : ready ? VIEWS[tab]() : viewWelcome()));
   scrollTo(0, y);
   shown = key;
-  const item = (id, icon, text) => h('button', { 'aria-current': tab === id && 'page', onclick: () => { tab = id; render(); } }, h('span', {}, icon), text);
+  const item = (id, icon, text) => h('button', { 'aria-current': (tab === id || (id === 'altro' && tab === 'categorie')) && 'page', onclick: () => { tab = id; render(); } }, h('span', {}, icon), text);
   $('#nav').hidden = !ready || gate;
   $('#nav').replaceChildren(item('riepilogo', '📊', 'Riepilogo'), item('movimenti', '🧾', 'Movimenti'),
     h('button', { cls: 'add', onclick: () => openTransaction(null) }, h('span', {}, '+'), 'Aggiungi'), item('altro', '⚙️', 'Altro'));

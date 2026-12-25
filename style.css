@@ -85,7 +85,8 @@ dialog.sheet { width: 100%; max-width: 560px; height: 100dvh; max-width: min(560
 .amount input { max-width: 85%; border: 0; background: none; text-align: right; outline: 0; font-weight: 700; padding: 0; caret-color: var(--accent); }
 .amount input::placeholder { color: var(--muted); opacity: .6; }
 .cats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.cats button { min-height: 54px; border-radius: 12px; background: var(--card); font-size: 12px; padding: 4px 2px; border: 2px solid transparent; }
+.cats button { min-height: 54px; border-radius: 12px; background: var(--card); font-size: 12px; padding: 4px 0; border: 2px solid transparent; }
+.cats button { overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; letter-spacing: -.02em; }
 .cats span { display: block; font-size: 20px; line-height: 1.2; }
 .cats button[aria-pressed="true"] { border-color: var(--accent); font-weight: 600; }
 .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
@@ -103,3 +104,9 @@ dialog.ask { margin: auto; width: min(360px, calc(100% - 32px)); border-radius: 
 #toast button { min-height: 44px; font-weight: 700; text-decoration: underline; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 .compact { margin-bottom: 8px; } .compact .field { margin-top: 0; } .compact .field > span { display: none; }
+.split { padding: 0; } .split .row { flex: 1; min-width: 0; border: 0; }
+.up { width: 52px; align-self: stretch; color: var(--accent); font-size: 20px; }
+.icons { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.icons button { min-height: 44px; font-size: 23px; border-radius: 10px; border: 2px solid transparent; }
+.icons button[aria-pressed="true"] { border-color: var(--accent); background: var(--card); }
+.preview { font-size: 48px; text-align: center; }
