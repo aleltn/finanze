@@ -219,7 +219,7 @@ function openAccount(old) {
   const bal = balanceInput(old?.initialCents || 0);
   const touches = (t) => t.accountId === old.id || t.toAccountId === old.id;
   const used = old && (data.transactions.some(touches) || data.recurring.some(touches));
-  const planned = old && data.recurring.some((r) => !r.paused && touches(r));
+  const planned = old && data.recurring.some((r) => L.isActive(r) && touches(r));
   const balance = old && L.accountBalances(data.accounts, data.transactions).get(old.id);
   const canHide = old && (old.archived || (balance === 0 && !planned && data.accounts.filter((a) => !a.archived).length > 1));
   const lastOne = old && data.accounts.filter((a) => !a.archived && a.id !== old.id).length === 0;
@@ -253,7 +253,7 @@ function openAccount(old) {
 /* ---------- Ricorrenti ---------- */
 
 const plannedFields = (r) => ({ type: r.type, amountCents: r.amountCents, date: r.nextDate, accountId: r.accountId,
-  toAccountId: r.toAccountId, categoryId: r.categoryId, note: r.note });
+  toAccountId: r.toAccountId, categoryId: r.categoryId, note: L.plannedNote(r) });
 const recIcon = (r) => (r.type === 'trasferimento' ? '🔄' : byId(data.categories, r.categoryId).icon);
 const signed = (r) => (r.type === 'trasferimento' ? euro(r.amountCents) : euro(r.type === 'spesa' ? -r.amountCents : r.amountCents, { plus: true }));
 
@@ -269,10 +269,11 @@ async function settle(rec, confirm) {
     const before = budgetNow();
     await commit({ put: { recurring: [next], ...(confirm && { transactions: [item] }) } });
     const alert = budgetAlert(before);
-    toast(`${rec.note}: ${confirm ? 'registrato' : 'scadenza saltata'}${alert && `. ${alert}`}`, 'Annulla', () => {
+    const last = L.isFinished(next) ? '. Era l’ultima rata' : '';
+    toast(`${L.plannedNote(rec)}: ${confirm ? 'registrato' : 'scadenza saltata'}${last}${alert && `. ${alert}`}`, 'Annulla', () => {
       const cur = byId(data.recurring, rec.id);
-      if (!cur || cur.nextDate !== next.nextDate || cur.freq !== next.freq) return toast('Non si può annullare: il ricorrente è cambiato');
-      return commit({ put: { recurring: [{ ...cur, nextDate: rec.nextDate, day: rec.day }] }, del: confirm ? { transactions: [item.id] } : {} });
+      if (!cur || cur.nextDate !== next.nextDate || cur.freq !== next.freq || cur.total !== next.total || cur.done !== next.done) return toast('Non si può annullare: il ricorrente è cambiato');
+      return commit({ put: { recurring: [{ ...cur, nextDate: rec.nextDate, day: rec.day, ...(rec.total && { done: rec.done }) }] }, del: confirm ? { transactions: [item.id] } : {} });
     });
   } finally { settling = false; }
 }
@@ -283,7 +284,7 @@ function dueCard() {
   return h('div', { cls: 'card' }, h('b', {}, `Da confermare (${due.length})`),
     due.map(({ rec, more }) => h('div', { cls: 'due' },
       h('div', { cls: 'top' }, h('span', { cls: 'name' }, `${recIcon(rec)} ${rec.note}`), h('b', { cls: `num ${rec.type === 'entrata' ? 'in' : ''}` }, signed(rec))),
-      h('div', { cls: 'small muted' }, `${L.formatDate(rec.nextDate)} · ${byId(data.accounts, rec.accountId).name}`,
+      h('div', { cls: 'small muted' }, `${L.formatDate(rec.nextDate)} · ${rec.total ? `${L.installmentLabel(rec)} · ` : ''}${byId(data.accounts, rec.accountId).name}`,
         more > 0 && ` · poi ${more === 1 ? 'un’altra scadenza arretrata' : `altre ${more} scadenze arretrate`}`),
       h('div', { cls: 'actions' },
         h('button', { cls: 'btn', 'aria-label': `Salta ${rec.note}`, onclick: () => guard(() => settle(rec, false)) }, 'Salta'),
@@ -297,6 +298,22 @@ function openRecurring(old) {
     accountId: accounts[0].id, toAccountId: null, categoryId: '', paused: false, createdAt: now() };
   const name = h('input', { cls: 'input', maxlength: 60, autocomplete: 'off', placeholder: 'Es. Affitto', value: r.note });
   const amount = h('input', { cls: 'input num', inputmode: 'decimal', autocomplete: 'off', placeholder: '0,00', value: old ? L.centsToInput(old.amountCents) : '' });
+  const finished = old && L.isFinished(old);
+  const whole = (label, v) => h('input', { cls: 'input num', inputmode: 'numeric', autocomplete: 'off', maxlength: 3, 'aria-label': label, value: String(v), oninput: () => drawPlan() });
+  const total = whole('Numero di rate', old?.total || 3), done = whole('Già pagate', old?.total ? old.done : 0);
+  const count = (i) => (/^\d+$/.test(i.value.trim()) ? Number(i.value) : NaN);
+  let limited = Boolean(old?.total);
+  const amountLabel = h('span'), planNote = h('p', { cls: 'small muted field', role: 'status' });
+  const planBox = h('div', {}, h('div', { cls: 'two' }, h('label', { cls: 'field' }, h('span', {}, 'Numero di rate'), total),
+    h('label', { cls: 'field' }, h('span', {}, 'Già pagate'), done)), planNote);
+  function drawPlan() {
+    planBox.hidden = !limited;
+    amountLabel.textContent = limited ? 'Importo di ogni rata in euro' : 'Importo in euro';
+    const n = count(total), k = count(done), c = L.parseEuro(amount.value);
+    planNote.textContent = n > k && c > 0 ? `Totale ${euro(n * c)}. ${n - k === 1 ? 'Resta 1 rata' : `Restano ${n - k} rate`}: ${euro((n - k) * c)}.` : '';
+  }
+  amount.addEventListener('input', drawPlan);
+  drawPlan();
   const body = h('div');
   const draw = () => {
     const options = accounts.map((a) => [a.id, `${accIcon(a)} ${a.name}`]);
@@ -318,14 +335,16 @@ function openRecurring(old) {
     h('div', { cls: 'scroll' },
       segmented([['spesa', 'Spesa'], ['entrata', 'Entrata'], ['trasferimento', 'Trasferim.']], r.type, (v) => { r.type = v; error.textContent = ''; draw(); }, 'Tipo di movimento'),
       h('label', { cls: 'field' }, h('span', {}, 'Descrizione'), name),
-      h('label', { cls: 'field' }, h('span', {}, 'Importo in euro'), amount),
+      h('label', { cls: 'field' }, amountLabel, amount),
       body,
       h('div', { cls: 'two' },
         select('Si ripete', Object.entries(L.FREQUENCIES).map(([k, v]) => [k, v.label]), r.freq, (v) => { r.freq = v; }),
         dateField(r.nextDate, (v) => { r.nextDate = v; }, 'Prossima scadenza', null)),
+      h('div', { cls: 'field' }, h('span', {}, 'Durata'),
+        segmented([[false, 'Continuo'], [true, 'A rate']], limited, (v) => { limited = v; error.textContent = ''; drawPlan(); }, 'Durata')), planBox,
       h('p', { cls: 'small muted field' }, old ? 'Le modifiche valgono dalla prossima scadenza. I movimenti già registrati non cambiano.'
         : 'Se questo mese l’hai già registrato, scegli la scadenza successiva.'),
-      old && secondary(old.paused ? 'Riattiva' : 'Sospendi', async () => {
+      old && !finished && secondary(old.paused ? 'Riattiva' : 'Sospendi', async () => {
         if (old.paused && !activeAccounts(old)) { error.textContent = 'Il conto è archiviato: riattivalo o scegline un altro e salva.'; return false; }
         await commit({ put: { recurring: [old.paused ? { ...L.skipPast(old, today()), paused: false } : { ...old, paused: true }] } });
         return toast(old.paused ? 'Ricorrente riattivato' : 'Ricorrente sospeso');
@@ -340,10 +359,12 @@ function openRecurring(old) {
     const item = { ...r, note: name.value.trim(), amountCents: L.parseEuro(amount.value) ?? 0,
       categoryId: transfer ? null : r.categoryId, toAccountId: transfer ? r.toAccountId : null,
       // Se la data non è stata toccata si conserva il giorno originale (es. il 31, anche se ora scade il 28)
+      total: limited ? count(total) : null, done: limited ? count(done) : 0,
       day: old && old.nextDate === r.nextDate ? old.day : Number(r.nextDate.slice(8)) };
     const err = L.validateRecurring(item, data.accounts, data.categories);
     if (err) return err;
-    if (!item.paused && !activeAccounts(item)) return 'Il conto è archiviato: scegline un altro.';
+    if (limited && item.done >= item.total && !finished) return 'Le rate risultano già tutte pagate.';
+    if (L.isActive(item) && !activeAccounts(item)) return 'Il conto è archiviato: scegline un altro.';
     if (item.nextDate !== old?.nextDate && item.nextDate < `${L.addMonths(today().slice(0, 7), -12)}-01`) return 'La scadenza è troppo indietro: al massimo un anno fa.';
     await commit({ put: { recurring: [item] } });
     toast('Ricorrente salvato');
@@ -355,16 +376,21 @@ function viewRecurring() {
   const all = [...data.recurring].sort((a, b) => (a.nextDate < b.nextDate ? -1 : a.nextDate > b.nextDate ? 1 : a.createdAt - b.createdAt));
   const row = (r) => h('button', { cls: 'row', onclick: () => openRecurring(r) }, h('span', { cls: 'ico' }, recIcon(r)),
     h('div', { cls: 'grow' }, h('div', {}, r.note),
-      h('div', { cls: 'small muted' }, `${r.paused ? '' : `${L.formatDate(r.nextDate)} · `}${L.FREQUENCIES[r.freq].label}`)),
+      h('div', { cls: 'small muted' }, L.isFinished(r) ? `${r.total} rate su ${r.total}`
+        : `${r.paused ? '' : `${L.formatDate(r.nextDate)} · `}${L.installmentLabel(r) || L.FREQUENCIES[r.freq].label}`)),
     h('span', { cls: `num ${r.type === 'entrata' ? 'in' : ''}` }, signed(r)));
-  const paused = all.filter((r) => r.paused);
+  const finished = all.filter(L.isFinished), paused = all.filter((r) => r.paused && !L.isFinished(r));
+  const debts = all.filter((r) => r.type === 'spesa' && L.remainingCents(r) > 0);
   return [
     h('div', { cls: 'bar' }, h('button', { onclick: () => { tab = 'altro'; render(); } }, '‹ Altro')),
     h('h1', {}, 'Ricorrenti'),
-    h('div', { cls: 'card list' }, all.filter((r) => !r.paused).map(row),
+    debts.length > 0 && h('div', { cls: 'card' }, h('div', { cls: 'top' }, h('span', {}, 'Rate ancora da pagare'),
+      h('b', { cls: 'num' }, euro(debts.reduce((s, r) => s + L.remainingCents(r), 0))))),
+    h('div', { cls: 'card list' }, all.filter(L.isActive).map(row),
       h('button', { cls: 'row link', onclick: () => openRecurring(null) }, h('span', { cls: 'ico' }, '+'), 'Aggiungi ricorrente')),
     h('p', { cls: 'small muted field' }, 'Affitto, stipendio, abbonamenti… Il giorno della scadenza li trovi nel Riepilogo, da confermare. La data indicata è quella della prossima scadenza.'),
     ...(paused.length ? [h('h2', {}, 'Sospesi'), h('div', { cls: 'card list' }, paused.map(row))] : []),
+    ...(finished.length ? [h('h2', {}, 'Rate concluse'), h('div', { cls: 'card list' }, finished.map(row))] : []),
   ];
 }
 

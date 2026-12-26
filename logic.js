@@ -1,8 +1,8 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.5.0';
-export const BACKUP_FORMAT = 3; // 2: ricorrenti, 3: budget; i formati precedenti restano leggibili
+export const APP_VERSION = '1.6.0';
+export const BACKUP_FORMAT = 4; // 2: ricorrenti, 3: budget, 4: rate; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
 
@@ -163,6 +163,7 @@ export const sortTransactions = (list) =>
   [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt - a.createdAt));
 
 /* ---------- Ricorrenti ---------- */
+// total: numero di rate (null o assente = continuo). done: rate già pagate o saltate.
 // nextDate: prossima scadenza. day: giorno del mese voluto (31 = ultimo giorno nei mesi più corti).
 
 export const FREQUENCIES = {
@@ -182,21 +183,28 @@ export function followingDate({ nextDate, freq, day }) {
   const ym = addMonths(nextDate.slice(0, 7), months);
   return `${ym}-${pad(Math.min(day, daysInMonth(ym)))}`;
 }
-export const advance = (r) => ({ ...r, nextDate: followingDate(r) });
+export const advance = (r) => ({ ...r, nextDate: followingDate(r), ...(r.total && { done: r.done + 1 }) });
+export const isFinished = (r) => Boolean(r.total) && r.done >= r.total;
+export const isActive = (r) => !r.paused && !isFinished(r);
+export const installmentLabel = (r) => (r.total ? `rata ${Math.min(r.done + 1, r.total)} di ${r.total}` : '');
+export const plannedNote = (r) => (r.total ? `${r.note} (${installmentLabel(r)})` : r.note);
+/** Quanto resta da pagare di un acquisto a rate (0 se continuo). */
+export const remainingCents = (r) => (r.total ? Math.max(0, r.total - r.done) * r.amountCents : 0);
 
-/** Salta le scadenze passate (serve quando si riattiva un ricorrente sospeso). */
+/** Salta le scadenze passate quando si riattiva un ricorrente sospeso. Le rate no: restano da pagare. */
 export function skipPast(r, today) {
+  if (r.total) return r;
   while (r.nextDate < today) r = advance(r);
   return r;
 }
 
 /** Ricorrenti da confermare, dal più vecchio; `more` conta le ulteriori scadenze arretrate. */
 export function dueRecurring(recurring, today) {
-  return recurring.filter((r) => !r.paused && r.nextDate <= today)
+  return recurring.filter((r) => isActive(r) && r.nextDate <= today)
     .sort((a, b) => (a.nextDate < b.nextDate ? -1 : a.nextDate > b.nextDate ? 1 : a.createdAt - b.createdAt))
     .map((rec) => {
       let more = 0;
-      for (let r = advance(rec); r.nextDate <= today && more < 99; r = advance(r)) more++;
+      for (let r = advance(rec); !isFinished(r) && r.nextDate <= today && more < 99; r = advance(r)) more++;
       return { rec, more };
     });
 }
@@ -205,6 +213,10 @@ export function validateRecurring(r, accounts, categories) {
   if (typeof r.note !== 'string' || !r.note) return 'Scrivi una descrizione.';
   if (!Object.hasOwn(FREQUENCIES, r.freq)) return 'Scegli ogni quanto si ripete.';
   if (!Number.isInteger(r.day) || r.day < 1 || r.day > 31) return 'Giorno non valido.';
+  if (r.total != null) {
+    if (!Number.isInteger(r.total) || r.total < 1 || r.total > 360) return 'Il numero di rate deve essere tra 1 e 360.';
+    if (!Number.isInteger(r.done) || r.done < 0 || r.done > r.total) return 'Le rate già pagate non possono superare il totale.';
+  }
   return validateTransaction({ ...r, date: r.nextDate }, accounts, categories);
 }
 
