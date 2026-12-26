@@ -253,7 +253,7 @@ function openAccount(old) {
 /* ---------- Ricorrenti ---------- */
 
 const plannedFields = (r) => ({ type: r.type, amountCents: r.amountCents, date: r.nextDate, accountId: r.accountId,
-  toAccountId: r.toAccountId, categoryId: r.categoryId, note: L.plannedNote(r) });
+  toAccountId: r.toAccountId, categoryId: r.categoryId, note: L.plannedNote(r), recurringId: r.id });
 const recIcon = (r) => (r.type === 'trasferimento' ? '🔄' : byId(data.categories, r.categoryId).icon);
 const signed = (r) => (r.type === 'trasferimento' ? euro(r.amountCents) : euro(r.type === 'spesa' ? -r.amountCents : r.amountCents, { plus: true }));
 
@@ -372,6 +372,26 @@ function openRecurring(old) {
   });
 }
 
+let planMonth = '', planOpen = false;
+
+/** Somma dei pagamenti ricorrenti di un mese, dal mese in corso ai due anni successivi. */
+function planCard() {
+  const cur = today().slice(0, 7);
+  if (planMonth < cur) planMonth = cur;
+  const m = L.recurringMonth(data.recurring, data.transactions, planMonth, today());
+  const go = (n) => () => { planMonth = L.addMonths(planMonth, n); render(); };
+  const n = m.items.length;
+  return h('div', { cls: 'card plan' },
+    h('div', { cls: 'month' }, h('button', { 'aria-label': 'Mese precedente', disabled: planMonth <= cur, onclick: go(-1) }, '‹'),
+      h('b', {}, L.monthLabel(planMonth)), h('button', { 'aria-label': 'Mese successivo', disabled: planMonth >= L.addMonths(cur, 24), onclick: go(1) }, '›')),
+    h('div', { cls: 'center' }, h('div', { cls: 'small muted' }, 'Pagamenti ricorrenti del mese'), h('div', { cls: 'hero num' }, euro(m.total)),
+      planMonth === cur && n > 0 && h('div', { cls: 'small muted' }, `Già pagati ${euro(m.paid)} · Da pagare ${euro(m.due)}`)),
+    n ? h('details', { open: planOpen, ontoggle: (e) => { planOpen = e.target.open; } }, h('summary', {}, n === 1 ? 'Vedi il pagamento' : `Vedi i ${n} pagamenti`),
+      m.items.map((i) => h('div', { cls: 'planrow' }, h('span', { cls: 'small muted num' }, L.formatDate(i.date).slice(0, 5)),
+        h('span', { cls: 'name' }, `${byId(data.categories, i.categoryId).icon} ${i.note}`, i.paid && ' ', i.paid && h('span', { cls: 'small in num' }, '✓ pagato')), h('span', { cls: 'num' }, euro(i.cents)))))
+      : h('div', { cls: 'small muted center' }, 'Nessun pagamento previsto.'));
+}
+
 function viewRecurring() {
   const all = [...data.recurring].sort((a, b) => (a.nextDate < b.nextDate ? -1 : a.nextDate > b.nextDate ? 1 : a.createdAt - b.createdAt));
   const row = (r) => h('button', { cls: 'row', onclick: () => openRecurring(r) }, h('span', { cls: 'ico' }, recIcon(r)),
@@ -384,6 +404,7 @@ function viewRecurring() {
   return [
     h('div', { cls: 'bar' }, h('button', { onclick: () => { tab = 'altro'; render(); } }, '‹ Altro')),
     h('h1', {}, 'Ricorrenti'),
+    data.recurring.some((r) => r.type === 'spesa') && planCard(),
     debts.length > 0 && h('div', { cls: 'card' }, h('div', { cls: 'top' }, h('span', {}, 'Rate ancora da pagare'),
       h('b', { cls: 'num' }, euro(debts.reduce((s, r) => s + L.remainingCents(r), 0))))),
     h('div', { cls: 'card list' }, all.filter(L.isActive).map(row),

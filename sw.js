@@ -1,6 +1,6 @@
 // Copia l'app sul telefono, così funziona senza connessione.
 // A ogni aggiornamento VERSION deve cambiare (uguale ad APP_VERSION in logic.js).
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const CACHE = `finanze-${VERSION}`;
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'logic.js', 'db.js',
   'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];

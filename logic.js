@@ -1,8 +1,8 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.6.0';
-export const BACKUP_FORMAT = 4; // 2: ricorrenti, 3: budget, 4: rate; i formati precedenti restano leggibili
+export const APP_VERSION = '1.7.0';
+export const BACKUP_FORMAT = 5; // 2: ricorrenti, 3: budget, 4: rate, 5: ogni 4 e 5 mesi; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
 
@@ -172,6 +172,8 @@ export const FREQUENCIES = {
   mensile: { label: 'Ogni mese', months: 1 },
   bimestrale: { label: 'Ogni 2 mesi', months: 2 },
   trimestrale: { label: 'Ogni 3 mesi', months: 3 },
+  quadrimestrale: { label: 'Ogni 4 mesi', months: 4 },
+  cinquemesi: { label: 'Ogni 5 mesi', months: 5 },
   semestrale: { label: 'Ogni 6 mesi', months: 6 },
   annuale: { label: 'Ogni anno', months: 12 },
 };
@@ -207,6 +209,24 @@ export function dueRecurring(recurring, today) {
       for (let r = advance(rec); !isFinished(r) && r.nextDate <= today && more < 99; r = advance(r)) more++;
       return { rec, more };
     });
+}
+
+/**
+ * Pagamenti ricorrenti (solo spese) di un mese: quelli già confermati più quelli previsti.
+ * Nel mese in corso sono compresi anche gli arretrati dei mesi precedenti.
+ */
+export function recurringMonth(recurring, transactions, ym, today) {
+  const items = transactions.filter((t) => t.recurringId && t.type === 'spesa' && t.date.startsWith(ym))
+    .map((t) => ({ date: t.date, note: t.note, cents: t.amountCents, categoryId: t.categoryId, paid: true }));
+  const start = `${ym}-01`, end = `${ym}-${daysInMonth(ym)}`, isNow = ym === today.slice(0, 7);
+  for (let r of recurring.filter((x) => x.type === 'spesa' && isActive(x))) {
+    for (; !isFinished(r) && r.nextDate <= end; r = advance(r)) {
+      if (isNow || r.nextDate >= start) items.push({ date: r.nextDate, note: plannedNote(r), cents: r.amountCents, categoryId: r.categoryId, paid: false });
+    }
+  }
+  items.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const sum = (paid) => items.reduce((s, i) => (i.paid === paid ? s + i.cents : s), 0);
+  return { items, paid: sum(true), due: sum(false), total: sum(true) + sum(false) };
 }
 
 export function validateRecurring(r, accounts, categories) {
