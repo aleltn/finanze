@@ -1,7 +1,7 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.0.1';
 export const BACKUP_FORMAT = 6; // 2: ricorrenti, 3: budget per categoria, 4: rate, 5: ogni 4 e 5 mesi, 6: piano mensile; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
@@ -253,7 +253,8 @@ export function validateRecurring(r, accounts, categories) {
 /* ---------- Piano mensile ---------- */
 // plan: { start, boost, baseCategoryId, rules: [{ from, base, save, cap }] }
 // Ogni regola vale dal suo mese in poi, così i mesi passati conservano la loro.
-// Il fondo è una quota del saldo: fondo + Libero + impegni da pagare = saldo + entrata fissa non ancora arrivata.
+// Si dividono solo i soldi che ci sono: Libero + impegni da pagare + pronti per il mese dopo + fondo = saldo, sempre.
+// L'entrata fissa che arriva in un mese vale per quello dopo; il primo mese si copre con il saldo iniziale.
 
 export const REFUND_CATEGORY = 'e-rimborsi';
 export const ruleFor = (plan, ym) => plan.rules.findLast((r) => r.from <= ym) || plan.rules[0];
@@ -289,18 +290,22 @@ export function planMonth(plan, transactions, recurring, ym, today) {
   return r;
 }
 
-/** Situazione di oggi: mese in corso, fondo e quanta entrata fissa deve ancora arrivare. */
+/**
+ * Situazione di oggi. ready: entrata fissa già arrivata per il mese prossimo.
+ * awaited: entrata fissa di questo mese non ancora arrivata (intanto la anticipa il fondo).
+ */
 export function planStatus(plan, accounts, transactions, recurring, today) {
-  const cur = today.slice(0, 7), before = addMonths(plan.start, -1);
-  const opening = totalBalance(accountBalances(accounts, transactions, `${before}-${daysInMonth(before)}`));
-  let fund = opening - plan.boost, expected = 0, received = 0, month;
+  const cur = today.slice(0, 7);
+  let month, ready = 0, awaited = 0;
   for (let ym = plan.start; ym <= cur; ym = addMonths(ym, 1)) {
     month = planMonth(plan, transactions, recurring, ym, today);
-    expected += month.base; received += month.baseReceived;
-    // A fine mese l'avanzo va nel fondo; se invece si sfora, il fondo cala subito
-    fund += month.saved - month.fundSpent + (ym < cur ? month.left : Math.min(0, month.left));
+    const missing = ym === plan.start ? 0 : Math.max(0, month.base - ready); // ciò che era avanzato in più resta nel fondo
+    awaited = Math.max(0, missing - month.baseReceived);
+    ready = Math.max(0, month.baseReceived - missing);
   }
-  return { month, fund, opening, awaited: expected - received, daysLeft: daysInMonth(cur) - Number(today.slice(8)) + 1 };
+  const balance = totalBalance(accountBalances(accounts, transactions));
+  const free = Math.max(0, month.left);
+  return { month, balance, free, ready, awaited, fund: balance - free - month.due - ready, daysLeft: daysInMonth(cur) - Number(today.slice(8)) + 1 };
 }
 
 const validPlan = (p, categories) => Boolean(p && isValidDate(`${p.start}-01`) && Number.isSafeInteger(p.boost)

@@ -137,3 +137,4 @@ button.card { display: block; text-align: left; } .big { font-size: 24px; } .cen
 .herocard progress { background: #0003; margin: 10px 0 8px; } .herocard progress::-webkit-progress-bar { background: #0003; }
 .gold::-webkit-progress-value { background: var(--hero-ink); } .gold::-moz-progress-bar { background: var(--hero-ink); }
 .sheet .check { padding: 4px; }
+.money .fund b { font-size: 24px; } .money .sum { border-top: 2px solid var(--muted); }

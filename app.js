@@ -435,6 +435,7 @@ function freeText(item) {
   const s = planNow();
   if (!s || item.type === 'trasferimento' || item.recurringId || !item.date.startsWith(s.month.ym)) return '';
   if (item.type === 'entrata') {
+    if (item.categoryId === data.meta.plan.baseCategoryId) return s.ready ? `. Pronti per ${L.monthName(L.addMonths(s.month.ym, 1))}: ${euro(s.ready)}` : '';
     const one = L.planMonth(data.meta.plan, [item], [], s.month.ym, today());
     const free = one.extraFree + one.refunds;
     return [one.extraSaved && `. Fondo ${euro(one.extraSaved, { plus: true })}`, free && `. Libero ${euro(free, { plus: true })}`].filter(Boolean).join('');
@@ -457,7 +458,7 @@ function openPlan() {
       select('Categoria con cui la registri', incomes.map((c) => [c.id, `${c.icon} ${c.name}`]), baseCategoryId, (v) => { baseCategoryId = v; }),
       field('Da risparmiare ogni mese', save), field('Tetto per abbonamenti e rate', cap),
       first && field('Aiuto al Libero, solo per il primo mese', boost),
-      h('p', { cls: 'small muted field' }, first ? 'Il fondo parte dal saldo di fine mese scorso, meno l’aiuto del primo mese.' : 'Le modifiche valgono da questo mese in poi.')),
+      h('p', { cls: 'small muted field' }, first ? 'Il primo mese si copre con i soldi che hai già: l’entrata fissa che arriva in un mese vale per quello dopo.' : 'Le modifiche valgono da questo mese in poi.')),
     error, h('button', { cls: 'btn main' }, 'Salva'),
   ], async () => {
     const read = (i) => (i.value.trim() === '' ? 0 : L.parseEuro(i.value) ?? -1);
@@ -485,6 +486,8 @@ function viewBudget() {
     h('div', { cls: 'small muted' }, note));
   const bar = h('progress', { max: 100, cls: 'gold', 'aria-label': 'Libero già speso' });
   bar.value = m.free > 0 ? Math.min(100, Math.floor((m.spent * 100) / m.free)) : 100;
+  const place = (name, cents, cls = '', note = '') => h('div', { cls: `catrow ${cls}` }, h('div', { cls: 'top' }, h('span', {}, name),
+    h('b', { cls: `num ${cents < 0 ? 'bad' : ''}` }, euro(cents))), note && h('div', { cls: 'small muted' }, note));
   const over = m.commitments > m.cap;
   const extra = m.extraSaved;
   const next = [1, 2, 3].map((n) => L.planMonth(plan, data.transactions, data.recurring, L.addMonths(cur, n), today()));
@@ -494,14 +497,19 @@ function viewBudget() {
       h('div', { cls: 'hero num' }, euro(isNow ? m.left : Math.abs(m.left))), bar,
       h('div', { cls: 'small muted' }, `Spesi ${euro(m.spent)} di ${euro(m.free)}`, isNow && m.left > 0 && ` · circa ${euro(Math.floor(m.left / s.daysLeft))} al giorno`)),
     isNow && m.left < 0 && h('div', { cls: 'card notice' }, `⛔ Hai superato il Libero: ${euro(-m.left)} li stai prendendo dal fondo.`),
-    isNow && s.awaited > 0 && h('div', { cls: 'card notice small' }, `Devono ancora arrivare ${euro(s.awaited)} di entrata fissa: il piano li conta già. Fino ad allora in mano hai ${euro(L.totalBalance(L.accountBalances(data.accounts, data.transactions)))}.`),
+    isNow && s.fund < 0 && h('div', { cls: 'card notice' }, `⚠️ Il fondo è sotto zero: ${euro(-s.fund)} dei soldi destinati al mese sono già stati usati.`),
+    isNow && s.awaited > 0 && h('div', { cls: 'card notice small' }, `Devono ancora arrivare ${euro(s.awaited)} per ${L.monthName(cur)}. Nel frattempo li anticipa il fondo.`),
     h('h2', {}, 'Come si divide il mese'),
     h('div', { cls: 'card' },
-      part('🌱', 'Risparmio', m.saved, extra ? `${euro(m.save)} fissi + ${euro(m.extraSaved)} dagli extra` : 'Messi da parte per primi'),
+      part('🌱', 'Risparmio', m.saved, extra ? `${euro(m.save)} fissi + ${euro(m.extraSaved)} dagli extra` : month <= plan.start ? 'Restano nel fondo' : 'Messi da parte per primi'),
       part('🔁', 'Impegni', m.commitments, `${over ? '⚠️ Oltre il tetto di ' : 'Tetto '}${euro(m.cap)} · ${m.due ? `da pagare ${euro(m.due)}` : 'tutto pagato'}`),
       part('🎈', 'Libero', m.free, [m.boost && `${euro(m.boost)} di aiuto iniziale`, m.extraFree && `${euro(m.extraFree)} dagli extra`, m.refunds && `${euro(m.refunds)} di rimborsi`].filter(Boolean).join(' + ') || 'Quello che resta')),
-    isNow && h('div', { cls: 'card' }, h('div', { cls: 'top' }, h('span', {}, '✈️ Il tuo fondo'), h('b', { cls: 'num big' }, euro(s.fund))),
-      h('div', { cls: 'small muted' }, `Questo mese: ${euro(m.saved, { plus: true })}${m.fundSpent ? `, usati ${euro(m.fundSpent)}` : ''}. A fine mese si aggiunge l’avanzo del Libero.`)),
+    isNow && h('h2', {}, 'Dove sono i tuoi soldi'),
+    isNow && h('div', { cls: 'card money' },
+      place('🎈 Libero rimasto', s.free), place('🔁 Impegni da pagare', m.due),
+      s.ready > 0 && place(`📥 Pronti per ${L.monthName(L.addMonths(cur, 1))}`, s.ready),
+      place('✈️ Il tuo fondo', s.fund, 'fund', m.fundSpent ? `Usati ${euro(m.fundSpent)} questo mese` : 'Per viaggi e imprevisti'),
+      place('Saldo totale', s.balance, 'sum')),
     isNow && h('h2', {}, 'Libero nei prossimi mesi'),
     isNow && h('div', { cls: 'card' }, next.map((x) => part('🗓️', L.monthName(x.ym), x.free, `Con ${euro(x.commitments)} di impegni${x.commitments > x.cap ? ' ⚠️' : ''}`))),
     isNow && h('button', { cls: 'btn wide', onclick: openPlan }, 'Modifica il piano'),
