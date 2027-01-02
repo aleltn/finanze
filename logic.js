@@ -1,8 +1,8 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.8.0';
-export const BACKUP_FORMAT = 5; // 2: ricorrenti, 3: budget, 4: rate, 5: ogni 4 e 5 mesi; i formati precedenti restano leggibili
+export const APP_VERSION = '2.0.0';
+export const BACKUP_FORMAT = 6; // 2: ricorrenti, 3: budget per categoria, 4: rate, 5: ogni 4 e 5 mesi, 6: piano mensile; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
 
@@ -239,47 +239,6 @@ export function dueOn(recurring, date) {
   }).filter((r) => !isFinished(r) && r.nextDate === date);
 }
 
-/* ---------- Calendario ---------- */
-
-/** Dati dell'evento per il Calendario, dalla prima scadenza dopo oggi; null se non ce ne sono più. Senza importo. */
-export function calendarPlan(r, today) {
-  if (!isActive(r)) return null;
-  while (!isFinished(r) && r.nextDate <= today) r = advance(r);
-  if (isFinished(r)) return null;
-  const count = r.total ? r.total - r.done : null;
-  let last = r;
-  for (let i = 1; i < count; i++) last = advance(last);
-  const kind = { spesa: 'Pagamento', entrata: 'Entrata', trasferimento: 'Trasferimento' }[r.type];
-  return { id: r.id, title: `${kind}: ${r.note}`, first: r.nextDate, last: count ? last.nextDate : null, count, freq: r.freq, day: r.day };
-}
-
-function repeatRule({ freq, day, count }) {
-  if (count === 1) return null;
-  const { days, months } = FREQUENCIES[freq];
-  // Dal 29 al 31 si chiede "l'ultimo giorno possibile", altrimenti il calendario salterebbe i mesi corti
-  const short = { 29: ';BYMONTHDAY=28,29;BYSETPOS=-1', 30: ';BYMONTHDAY=28,29,30;BYSETPOS=-1', 31: ';BYMONTHDAY=-1' }[day] || '';
-  return `RRULE:${days ? `FREQ=WEEKLY;INTERVAL=${days / 7}` : `FREQ=MONTHLY;INTERVAL=${months}${short}`}${count ? `;COUNT=${count}` : ''}`;
-}
-
-/** File evento (.ics): alle 9:00 del giorno della scadenza, con avviso un giorno prima. */
-export function calendarFile(plan, now) {
-  const esc = (s) => s.replace(/[\\;,]/g, '\\$&').replace(/\s+/g, ' ');
-  const size = (s) => new TextEncoder().encode(s).length;
-  const fold = (line) => { // lo standard ammette righe di 75 byte al massimo
-    const out = [''];
-    for (const ch of line) { if (size(out.at(-1) + ch) > 75) out.push(' '); out[out.length - 1] += ch; }
-    return out.join('\r\n');
-  };
-  const d = plan.first.replace(/-/g, '');
-  return [
-    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Finanze//IT', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'BEGIN:VEVENT',
-    `UID:${plan.id}@finanze`, `DTSTAMP:${new Date(now).toISOString().replace(/[-:]|\.\d+/g, '')}`,
-    `DTSTART:${d}T090000`, `DTEND:${d}T091500`, `SUMMARY:${esc(plan.title)}`, repeatRule(plan), 'TRANSP:TRANSPARENT',
-    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${esc(plan.title)}`, 'TRIGGER:-P1D', 'END:VALARM',
-    'END:VEVENT', 'END:VCALENDAR',
-  ].filter(Boolean).map(fold).join('\r\n') + '\r\n';
-}
-
 export function validateRecurring(r, accounts, categories) {
   if (typeof r.note !== 'string' || !r.note) return 'Scrivi una descrizione.';
   if (!Object.hasOwn(FREQUENCIES, r.freq)) return 'Scegli ogni quanto si ripete.';
@@ -291,41 +250,63 @@ export function validateRecurring(r, accounts, categories) {
   return validateTransaction({ ...r, date: r.nextDate }, accounts, categories);
 }
 
-/* ---------- Budget ---------- */
-// Un budget ha lo stesso id della categoria. limits: [{ from: 'AAAA-MM', cents }] in ordine di mese:
-// ogni limite vale da quel mese in poi (0 = tolto), così i mesi passati conservano il loro.
+/* ---------- Piano mensile ---------- */
+// plan: { start, boost, baseCategoryId, rules: [{ from, base, save, cap }] }
+// Ogni regola vale dal suo mese in poi, così i mesi passati conservano la loro.
+// Il fondo è una quota del saldo: fondo + Libero + impegni da pagare = saldo + entrata fissa non ancora arrivata.
 
-export const limitFor = (budget, ym) => budget?.limits.findLast((l) => l.from <= ym)?.cents || 0;
+export const REFUND_CATEGORY = 'e-rimborsi';
+export const ruleFor = (plan, ym) => plan.rules.findLast((r) => r.from <= ym) || plan.rules[0];
 
-/** Budget con il nuovo limite valido da `ym` in poi; null se non resta nessun limite. */
-export function setLimit(budget, id, ym, cents) {
-  const limits = (budget?.limits || []).filter((l) => l.from < ym);
-  if ((limits.at(-1)?.cents || 0) !== cents) limits.push({ from: ym, cents });
-  return limits.length ? { id, limits } : null;
+/** Nuove regole valide da `ym` in poi. */
+export function setRule(plan, ym, rule) {
+  return { ...plan, rules: [...plan.rules.filter((r) => r.from < ym), { from: ym, ...rule }] };
 }
 
-/** 0 = tutto bene, 1 = almeno l'80%, 2 = almeno il 100% */
-export const budgetLevel = (spent, limit) => (spent >= limit ? 2 : spent * 100 >= limit * 80 ? 1 : 0);
-
-/** Situazione del mese per ogni categoria con un limite. */
-export function budgetStatus(budgets, transactions, ym) {
-  const spentBy = monthSummary(transactions, ym).byCategory;
-  return budgets.map((b) => {
-    const limit = limitFor(b, ym), spent = spentBy.get(b.id) || 0;
-    return { id: b.id, limit, spent, left: limit - spent, percent: limit ? Math.floor((spent * 100) / limit) : 0, level: budgetLevel(spent, limit) };
-  }).filter((b) => b.limit > 0);
+/** Un mese del piano. Gli impegni sono i ricorrenti di spesa (abbonamenti e rate), pagati o ancora previsti. */
+export function planMonth(plan, transactions, recurring, ym, today) {
+  const { base, save, cap } = ruleFor(plan, ym);
+  const r = { ym, base, save, cap, boost: ym === plan.start ? plan.boost : 0, extraSaved: 0, extraFree: 0, refunds: 0,
+    paid: 0, due: 0, spent: 0, fundSpent: 0, baseReceived: 0 };
+  for (const t of transactions) {
+    if (!t.date.startsWith(ym)) continue;
+    if (t.type === 'spesa') r[t.fromFund ? 'fundSpent' : t.recurringId ? 'paid' : 'spent'] += t.amountCents;
+    if (t.type !== 'entrata') continue;
+    if (t.categoryId === plan.baseCategoryId) r.baseReceived += t.amountCents;
+    else if (t.toFund) r.extraSaved += t.amountCents;
+    else if (t.categoryId === REFUND_CATEGORY) r.refunds += t.amountCents;
+    else {
+      const half = Math.floor(t.amountCents / 2); // il centesimo dispari va al Libero
+      r.extraSaved += half; r.extraFree += t.amountCents - half;
+    }
+  }
+  // Nei mesi chiusi non c'è più nulla "da pagare": gli arretrati pesano sul mese in corso
+  if (ym >= today.slice(0, 7)) r.due = recurringMonth(recurring, [], ym, today).due;
+  r.commitments = r.paid + r.due;
+  r.saved = r.save + r.extraSaved;
+  r.free = r.base + r.boost + r.refunds + r.extraFree - r.save - r.commitments;
+  r.left = r.free - r.spent;
+  return r;
 }
 
-/** Categorie che hanno appena superato una soglia (80% o 100%). */
-export function crossedBudgets(before, after) {
-  return after.filter((a) => a.level > (before.find((b) => b.id === a.id)?.level || 0));
+/** Situazione di oggi: mese in corso, fondo e quanta entrata fissa deve ancora arrivare. */
+export function planStatus(plan, accounts, transactions, recurring, today) {
+  const cur = today.slice(0, 7), before = addMonths(plan.start, -1);
+  const opening = totalBalance(accountBalances(accounts, transactions, `${before}-${daysInMonth(before)}`));
+  let fund = opening - plan.boost, expected = 0, received = 0, month;
+  for (let ym = plan.start; ym <= cur; ym = addMonths(ym, 1)) {
+    month = planMonth(plan, transactions, recurring, ym, today);
+    expected += month.base; received += month.baseReceived;
+    // A fine mese l'avanzo va nel fondo; se invece si sfora, il fondo cala subito
+    fund += month.saved - month.fundSpent + (ym < cur ? month.left : Math.min(0, month.left));
+  }
+  return { month, fund, opening, awaited: expected - received, daysLeft: daysInMonth(cur) - Number(today.slice(8)) + 1 };
 }
 
-function validBudget(b, categories) {
-  return categories.some((c) => c.id === b.id && c.kind === 'spesa') && Array.isArray(b.limits) && b.limits.length > 0
-    && b.limits.every((l, i) => l && isValidDate(`${l.from}-01`) && Number.isSafeInteger(l.cents) && l.cents >= 0 && l.cents <= MAX_CENTS
-      && (i === 0 || b.limits[i - 1].from < l.from));
-}
+const validPlan = (p, categories) => Boolean(p && isValidDate(`${p.start}-01`) && Number.isSafeInteger(p.boost)
+  && categories.some((c) => c.id === p.baseCategoryId && c.kind === 'entrata') && Array.isArray(p.rules) && p.rules.length
+  && p.rules.every((r, i) => r && isValidDate(`${r.from}-01`) && [r.base, r.save, r.cap].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_CENTS)
+    && (i === 0 || p.rules[i - 1].from < r.from)));
 
 /* ---------- Ricerca ---------- */
 
@@ -406,8 +387,8 @@ async function checksum(data) {
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function createBackup({ accounts, categories, transactions, recurring = [], budgets = [], settings }, now) {
-  const data = { accounts, categories, transactions, recurring, budgets, settings };
+export async function createBackup({ accounts, categories, transactions, recurring = [], settings }, now) {
+  const data = { accounts, categories, transactions, recurring, settings };
   return JSON.stringify({
     app: BACKUP_APP, format: BACKUP_FORMAT, appVersion: APP_VERSION, exportedAt: now,
     checksum: await checksum(data), data,
@@ -428,8 +409,8 @@ export async function readBackup(text) {
   if (!isObj(d) || !isObj(d.settings) || !Number.isSafeInteger(f.exportedAt)) bad('Il backup è incompleto.');
   if (f.checksum !== await checksum(d)) bad('Il backup è danneggiato o è stato modificato.');
   if (f.format < 2) d = { ...d, recurring: [] };
-  if (f.format < 3) d = { ...d, budgets: [] };
-  for (const k of ['accounts', 'categories', 'transactions', 'recurring', 'budgets']) {
+  if (f.format < 6) { const { budgets, ...rest } = d; d = rest; } // i vecchi limiti per categoria non servono più
+  for (const k of ['accounts', 'categories', 'transactions', 'recurring']) {
     if (!Array.isArray(d[k]) || !d[k].every((x) => isObj(x) && str(x.id))) bad('Il backup è incompleto.');
     if (new Set(d[k].map((x) => x.id)).size !== d[k].length) bad('Il backup contiene elementi doppi.');
   }
@@ -452,7 +433,7 @@ export async function readBackup(text) {
     const err = validateRecurring(r, d.accounts, d.categories);
     if (err || !Number.isSafeInteger(r.createdAt)) bad(`Il backup contiene un ricorrente non valido. ${err || ''}`.trim());
   }
-  if (!d.budgets.every((b) => validBudget(b, d.categories))) bad('Il backup contiene un budget non valido.');
+  if (d.settings.plan != null && !validPlan(d.settings.plan, d.categories)) bad('Il backup contiene un piano mensile non valido.');
   return { data: d, exportedAt: f.exportedAt };
 }
 

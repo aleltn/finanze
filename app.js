@@ -20,7 +20,7 @@ function h(tag, props = {}, ...children) {
   return el;
 }
 
-let data = { accounts: [], categories: [], transactions: [], recurring: [], budgets: [], meta: {} };
+let data = { accounts: [], categories: [], transactions: [], recurring: [], meta: {} };
 let tab = 'riepilogo';
 let month = today().slice(0, 7);
 let lastDay = today();
@@ -137,6 +137,11 @@ function openTransaction(old, plan) {
   const body = h('div');
   let fresh = Boolean(src); // in modifica, il primo tasto sostituisce l'importo
 
+  const fund = h('input', { type: 'checkbox' }), toFund = h('input', { type: 'checkbox' });
+  fund.checked = Boolean(t.fromFund); toFund.checked = Boolean(t.toFund);
+  const toFundBox = h('label', { cls: 'check' }, toFund, '✈️ Metti tutto nel fondo');
+  const fundBox = h('label', { cls: 'check' }, fund, '✈️ Paga dal fondo (viaggi, imprevisti)');
+
   const drawBody = () => {
     const options = accounts.map((a) => [a.id, `${accIcon(a)} ${a.name}`]);
     const pickAccount = (label, key) => select(label, options, t[key], (v) => { t[key] = v; });
@@ -154,7 +159,8 @@ function openTransaction(old, plan) {
       .map((c) => h('button', { type: 'button', 'aria-pressed': String(c.id === t.categoryId),
         onclick: () => { t.categoryId = c.id; drawCats(); } }, h('span', {}, c.icon), c.name)));
     drawCats();
-    body.replaceChildren(h('div', { cls: 'two compact' }, pickAccount('Conto', 'accountId'), date), cats);
+    body.replaceChildren(h('div', { cls: 'two compact' }, pickAccount('Conto', 'accountId'), date), cats,
+      !data.meta.plan ? '' : t.type === 'spesa' ? fundBox : toFundBox);
   };
   drawBody();
 
@@ -183,16 +189,16 @@ function openTransaction(old, plan) {
       const transfer = t.type === 'trasferimento';
       const item = { ...t, amountCents: L.parseEuro(amount.value) ?? 0, note: note.value.trim(), updatedAt: now(),
         categoryId: transfer ? null : t.categoryId, toAccountId: transfer ? t.toAccountId : null };
+      if (item.type === 'spesa' && fund.checked) item.fromFund = true; else delete item.fromFund;
+      if (item.type === 'entrata' && toFund.checked) item.toFund = true; else delete item.toFund;
+      if (item.toFund && item.categoryId === data.meta.plan?.baseCategoryId) return 'L’entrata fissa è già divisa dal piano: togli “Metti tutto nel fondo”.';
       const err = L.validateTransaction(item, data.accounts, data.categories, today());
       if (err) return err;
       month = item.date.slice(0, 7);
-      const before = budgetNow();
       await commit({ put: { transactions: [item], ...(plan && { recurring: [L.advance(plan)] }) },
         meta: src ? {} : { lastAccountId: item.accountId } });
       const what = { spesa: 'Spesa', entrata: 'Entrata', trasferimento: 'Trasferimento' }[item.type];
-      const alert = budgetAlert(before);
-      toast(`${what} di ${euro(item.amountCents)} ${old ? 'aggiornat' : 'salvat'}${transfer ? 'o' : 'a'}${alert && `. ${alert}`}`,
-        alert && 'Vedi', () => { month = today().slice(0, 7); tab = 'budget'; render(); });
+      toast(`${what} di ${euro(item.amountCents)} ${old ? 'aggiornat' : 'salvat'}${transfer ? 'o' : 'a'}${freeText(item)}`);
       return null;
     });
 }
@@ -266,11 +272,9 @@ async function settle(rec, confirm) {
   try {
     const next = L.advance(rec);
     const item = { id: crypto.randomUUID(), ...plannedFields(rec), createdAt: now(), updatedAt: now() };
-    const before = budgetNow();
     await commit({ put: { recurring: [next], ...(confirm && { transactions: [item] }) } });
-    const alert = budgetAlert(before);
     const last = L.isFinished(next) ? '. Era l’ultima rata' : '';
-    toast(`${L.plannedNote(rec)}: ${confirm ? 'registrato' : 'scadenza saltata'}${last}${alert && `. ${alert}`}`, 'Annulla', () => {
+    toast(`${L.plannedNote(rec)}: ${confirm ? 'registrato' : 'scadenza saltata'}${last}`, 'Annulla', () => {
       const cur = byId(data.recurring, rec.id);
       if (!cur || cur.nextDate !== next.nextDate || cur.freq !== next.freq || cur.total !== next.total || cur.done !== next.done) return toast('Non si può annullare: il ricorrente è cambiato');
       return commit({ put: { recurring: [{ ...cur, nextDate: rec.nextDate, day: rec.day, ...(rec.total && { done: rec.done }) }] }, del: confirm ? { transactions: [item.id] } : {} });
@@ -297,34 +301,6 @@ function tomorrowCard() {
   if (!list.length) return null;
   return h('div', { cls: 'card' }, h('b', {}, 'In arrivo domani'), list.map((r) => h('div', { cls: 'planrow' },
     h('span', { cls: 'name' }, `${recIcon(r)} ${L.plannedNote(r)}`), h('span', { cls: `num ${r.type === 'entrata' ? 'in' : ''}` }, signed(r)))));
-}
-
-/** Avviso il giorno prima, affidato al Calendario dell'iPhone. */
-function openCalendar(r) {
-  const plan = L.calendarPlan(r, today());
-  const line = (label, text) => h('div', { cls: 'planrow' }, h('span', { cls: 'small muted name' }, label), h('b', { cls: 'right' }, text));
-  const repeat = plan.count === 1 ? 'Mai' : L.FREQUENCIES[plan.freq].label;
-  sheet('Avviso nel Calendario', null, (error) => [
-    h('div', { cls: 'scroll' },
-      h('div', { cls: 'card' }, line('Titolo', plan.title), line('Data', `${L.formatDate(plan.first)}, 9:00`), line('Ripeti', repeat),
-        plan.count > 1 && line('Fine ripetizione', L.formatDate(plan.last)), line('Avviso', '1 giorno prima')),
-      h('p', { cls: 'small muted field' }, 'Prova prima “Condividi evento” e cerca Calendario. Se non c’è, apri l’app Calendario, tocca + e copia i dati qui sopra.'),
-      plan.day > 28 && !L.FREQUENCIES[plan.freq].days && plan.count !== 1 && h('p', { cls: 'small muted field' }, `A mano, scegli il 28 invece del ${plan.day}: altrimenti il Calendario può saltare i mesi più corti.`),
-      h('p', { cls: 'small muted field' }, 'L’evento non contiene l’importo e non si aggiorna da solo: se modifichi, sospendi o elimini il ricorrente, correggilo anche nel Calendario.')),
-    error, h('button', { cls: 'btn main' }, 'Condividi evento'),
-  ], async () => {
-    const file = new File([L.calendarFile(plan, now())], 'promemoria-finanze.ics', { type: 'text/calendar' });
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file] }); return null; } catch (e) {
-        return e.name === 'AbortError' ? 'Condivisione annullata.' : 'Condivisione non riuscita: crea l’evento a mano con i dati qui sopra.';
-      }
-    }
-    const url = URL.createObjectURL(file);
-    const a = h('a', { href: url, download: file.name });
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    return null;
-  });
 }
 
 function openRecurring(old) {
@@ -379,7 +355,6 @@ function openRecurring(old) {
         segmented([[false, 'Continuo'], [true, 'A rate']], limited, (v) => { limited = v; error.textContent = ''; drawPlan(); }, 'Durata')), planBox,
       h('p', { cls: 'small muted field' }, old ? 'Le modifiche valgono dalla prossima scadenza. I movimenti già registrati non cambiano.'
         : 'Se questo mese l’hai già registrato, scegli la scadenza successiva.'),
-      old && L.calendarPlan(old, today()) && h('button', { type: 'button', cls: 'btn', onclick: () => openCalendar(old) }, 'Aggiungi al Calendario'),
       old && !finished && secondary(old.paused ? 'Riattiva' : 'Sospendi', async () => {
         if (old.paused && !activeAccounts(old)) { error.textContent = 'Il conto è archiviato: riattivalo o scegline un altro e salva.'; return false; }
         await commit({ put: { recurring: [old.paused ? { ...L.skipPast(old, today()), paused: false } : { ...old, paused: true }] } });
@@ -451,83 +426,85 @@ function viewRecurring() {
   ];
 }
 
-/* ---------- Budget ---------- */
+/* ---------- Piano mensile ---------- */
 
-const budgetNow = () => L.budgetStatus(data.budgets, data.transactions, today().slice(0, 7));
-const visibleBudgets = (list) => list.filter((b) => !byId(data.categories, b.id).archived || b.spent > 0);
-const budgetText = (b) => (b.left < 0 ? `⛔ Superato di ${euro(-b.left)}` : b.left === 0 ? '⛔ Limite raggiunto'
-  : `${b.level ? '⚠️ ' : ''}Restano ${euro(b.left)}`);
+const planNow = () => data.meta.plan && L.planStatus(data.meta.plan, data.accounts, data.transactions, data.recurring, today());
 
-/** Testo dell'avviso se l'ultima operazione ha fatto superare l'80% o il 100% (vuoto altrimenti). */
-function budgetAlert(before) {
-  return L.crossedBudgets(before, budgetNow()).map((b) => {
-    const name = byId(data.categories, b.id).name;
-    return b.level === 2 ? `⛔ Budget ${name} ${b.left < 0 ? 'superato' : 'esaurito'}` : `⚠️ Budget ${name} ${b.percent < 90 ? 'all’' : 'al '}${b.percent}%`;
-  }).join('. ');
+/** Dopo una spesa libera dice subito quanto resta. */
+function freeText(item) {
+  const s = planNow();
+  if (!s || item.type === 'trasferimento' || item.recurringId || !item.date.startsWith(s.month.ym)) return '';
+  if (item.type === 'entrata') {
+    const one = L.planMonth(data.meta.plan, [item], [], s.month.ym, today());
+    const free = one.extraFree + one.refunds;
+    return [one.extraSaved && `. Fondo ${euro(one.extraSaved, { plus: true })}`, free && `. Libero ${euro(free, { plus: true })}`].filter(Boolean).join('');
+  }
+  if (item.fromFund) return `. Fondo: ${euro(s.fund)}`;
+  return s.month.left < 0 ? `. ⛔ Libero superato di ${euro(-s.month.left)}` : `. Liberi: ${euro(s.month.left)}`;
 }
 
-function budgetCard() {
-  const list = visibleBudgets(budgetNow()).filter((b) => b.level).sort((a, b) => b.percent - a.percent);
-  if (!list.length) return null;
-  return h('button', { cls: 'card notice wide', onclick: () => { month = today().slice(0, 7); tab = 'budget'; render(); } },
-    h('b', {}, 'Attenzione al budget'),
-    list.map((b) => { const c = byId(data.categories, b.id);
-      return h('div', { cls: 'top small' }, h('span', {}, `${c.icon} ${c.name} · ${b.percent}%`), h('span', { cls: 'num' }, budgetText(b))); }));
-}
-
-function openBudget(c) {
-  const ym = today().slice(0, 7), budget = byId(data.budgets, c.id), limit = L.limitFor(budget, ym);
-  const spent = (m) => L.monthSummary(data.transactions, m).byCategory.get(c.id) || 0;
-  const input = h('input', { cls: 'input num', inputmode: 'decimal', autocomplete: 'off', placeholder: '0,00', value: limit ? L.centsToInput(limit) : '' });
-  const store = (cents) => {
-    const b = L.setLimit(budget, c.id, ym, cents);
-    return commit(b ? { put: { budgets: [b] } } : { del: { budgets: [c.id] } });
-  };
-  const prev = L.addMonths(ym, -1);
-  const d = sheet('Budget', null, (error) => [
-    h('div', { cls: 'scroll' }, h('div', { cls: 'preview', 'aria-hidden': 'true' }, c.icon), h('h1', { cls: 'center' }, c.name),
-      h('label', { cls: 'field' }, h('span', {}, 'Limite mensile in euro'), input),
-      h('p', { cls: 'small muted field' }, `Spesi a ${L.monthName(prev)}: ${euro(spent(prev))}. Questo mese finora: ${euro(spent(ym))}.`),
-      h('p', { cls: 'small muted field' }, 'Vale da questo mese in poi, finché non lo cambi. I mesi passati conservano il loro limite.'),
-      limit > 0 && h('button', { type: 'button', cls: 'btn', onclick: () => guard(async () => { await store(0); d.close(); toast('Limite tolto'); }) }, 'Togli limite')),
+function openPlan() {
+  const plan = data.meta.plan, cur = today().slice(0, 7), rule = plan ? L.ruleFor(plan, cur) : { base: 20000, save: 4000, cap: 6500 };
+  const first = !plan || plan.start === cur;
+  const money = (v) => h('input', { cls: 'input num', inputmode: 'decimal', autocomplete: 'off', placeholder: '0,00', value: v ? L.centsToInput(v) : '' });
+  const base = money(rule.base), save = money(rule.save), cap = money(rule.cap), boost = money(plan?.boost || 0);
+  const incomes = sortedCategories().filter((c) => c.kind === 'entrata' && (!c.archived || c.id === plan?.baseCategoryId));
+  let baseCategoryId = plan?.baseCategoryId || incomes[0].id;
+  const field = (label, input) => h('label', { cls: 'field' }, h('span', {}, label), input);
+  sheet('Il tuo piano', null, (error) => [
+    h('div', { cls: 'scroll' },
+      field('Entrata fissa del mese', base),
+      select('Categoria con cui la registri', incomes.map((c) => [c.id, `${c.icon} ${c.name}`]), baseCategoryId, (v) => { baseCategoryId = v; }),
+      field('Da risparmiare ogni mese', save), field('Tetto per abbonamenti e rate', cap),
+      first && field('Aiuto al Libero, solo per il primo mese', boost),
+      h('p', { cls: 'small muted field' }, first ? 'Il fondo parte dal saldo di fine mese scorso, meno l’aiuto del primo mese.' : 'Le modifiche valgono da questo mese in poi.')),
     error, h('button', { cls: 'btn main' }, 'Salva'),
   ], async () => {
-    const cents = L.parseEuro(input.value);
-    if (cents === null || cents <= 0) return 'Inserisci un limite maggiore di zero. Esempio: 150';
-    await store(cents);
-    toast('Budget salvato');
+    const read = (i) => (i.value.trim() === '' ? 0 : L.parseEuro(i.value) ?? -1);
+    const r = { base: read(base), save: read(save), cap: read(cap) }, b = first ? read(boost) : plan.boost;
+    if ([r.base, r.save, r.cap, b].some((v) => v < 0)) return 'Importo non valido. Esempio: 200';
+    if (!r.base) return 'Inserisci la tua entrata fissa.';
+    if (r.save > r.base) return 'Il risparmio non può superare l’entrata fissa.';
+    await commit({ meta: { plan: { ...L.setRule(plan || { start: cur, rules: [] }, cur, r), boost: b, baseCategoryId } } });
+    toast('Piano salvato');
     return null;
   });
 }
 
 function viewBudget() {
-  const isNow = month === today().slice(0, 7);
-  const list = visibleBudgets(L.budgetStatus(data.budgets, data.transactions, month));
-  const rows = sortedCategories().map((c) => [c, byId(list, c.id)]);
-  const open = (c, cls, ...content) => (isNow && !c.archived ? h('button', { cls, onclick: () => openBudget(c) }, content) : h('div', { cls }, content));
-  const meter = (b, label) => {
-    const bar = h('progress', { max: 100, cls: ['ok', 'warn', 'over'][b.level], 'aria-label': label });
-    bar.value = Math.min(b.percent, 100);
-    return bar;
-  };
-  const limit = list.reduce((s, b) => s + b.limit, 0), spent = list.reduce((s, b) => s + b.spent, 0);
-  const all = { limit, spent, left: limit - spent, percent: limit && Math.floor((spent * 100) / limit), level: L.budgetLevel(spent, limit) };
-  const without = isNow ? sortedCategories().filter((c) => c.kind === 'spesa' && !c.archived && !byId(list, c.id)) : [];
-  const spentBy = L.monthSummary(data.transactions, month).byCategory;
-  const line = (b) => h('div', { cls: 'sub small muted' }, h('span', {}, budgetText(b)), h('span', {}, `${b.percent}%`));
+  const plan = data.meta.plan, cur = today().slice(0, 7);
+  if (!plan) {
+    return [h('h1', {}, 'Budget'), h('div', { cls: 'card' }, h('b', {}, 'Prima il risparmio'),
+      h('p', { cls: 'field' }, 'Ogni mese metti da parte una cifra, copri abbonamenti e rate, e il resto è libero.'),
+      h('button', { cls: 'btn main wide', onclick: openPlan }, 'Crea il tuo piano'))];
+  }
+  const s = planNow(), isNow = month >= cur, started = month >= plan.start;
+  const m = isNow ? s.month : started && L.planMonth(plan, data.transactions, data.recurring, month, today());
+  if (!m) return [monthNav(), h('div', { cls: 'empty' }, `Il piano parte da ${L.monthLabel(plan.start)}.`)];
+  const part = (icon, name, cents, note) => h('div', { cls: 'catrow' }, h('div', { cls: 'top' }, h('span', {}, `${icon} ${name}`), h('b', { cls: 'num' }, euro(cents))),
+    h('div', { cls: 'small muted' }, note));
+  const bar = h('progress', { max: 100, cls: 'gold', 'aria-label': 'Libero già speso' });
+  bar.value = m.free > 0 ? Math.min(100, Math.floor((m.spent * 100) / m.free)) : 100;
+  const over = m.commitments > m.cap;
+  const extra = m.extraSaved;
+  const next = [1, 2, 3].map((n) => L.planMonth(plan, data.transactions, data.recurring, L.addMonths(cur, n), today()));
   return [
     monthNav(),
-    list.length ? h('div', { cls: 'card' }, h('span', { cls: 'small muted' }, 'Totale delle categorie con un limite'),
-      h('div', { cls: 'top' }, h('b', { cls: 'num big' }, euro(spent)), h('span', { cls: 'num muted' }, `di ${euro(limit)}`)),
-      meter(all, `Totale: ${all.percent}% del budget`), line(all))
-      : h('div', { cls: 'empty' }, isNow ? 'Nessun limite impostato. Tocca una categoria per darle un budget mensile.' : 'Nessun budget in questo mese.'),
-    list.length > 0 && h('div', { cls: 'card' }, rows.filter(([, b]) => b).map(([c, b]) => open(c, 'catrow',
-      h('div', { cls: 'top' }, h('span', {}, `${c.icon} ${c.name}`), h('span', { cls: 'num' }, h('b', {}, euro(b.spent)), ` di ${euro(b.limit)}`)),
-      meter(b, `${c.name}: ${b.percent}% del budget`), line(b)))),
-    ...(without.length ? [h('h2', {}, 'Senza limite'), h('div', { cls: 'card list' }, without.map((c) => open(c, 'row',
-      h('span', { cls: 'ico' }, c.icon), h('div', { cls: 'grow' }, h('div', {}, c.name)),
-      h('span', { cls: 'num muted' }, euro(spentBy.get(c.id) || 0)), h('span', { cls: 'muted' }, '›'))))] : []),
-    !isNow && list.length > 0 && h('p', { cls: 'small muted field' }, 'I limiti si modificano dal mese in corso.'),
+    h('div', { cls: 'card herocard' }, h('span', { cls: 'small muted' }, isNow ? 'Puoi ancora spendere' : m.left < 0 ? 'Hai superato il Libero di' : 'Avanzati e passati al fondo'),
+      h('div', { cls: 'hero num' }, euro(isNow ? m.left : Math.abs(m.left))), bar,
+      h('div', { cls: 'small muted' }, `Spesi ${euro(m.spent)} di ${euro(m.free)}`, isNow && m.left > 0 && ` · circa ${euro(Math.floor(m.left / s.daysLeft))} al giorno`)),
+    isNow && m.left < 0 && h('div', { cls: 'card notice' }, `⛔ Hai superato il Libero: ${euro(-m.left)} li stai prendendo dal fondo.`),
+    isNow && s.awaited > 0 && h('div', { cls: 'card notice small' }, `Devono ancora arrivare ${euro(s.awaited)} di entrata fissa: il piano li conta già. Fino ad allora in mano hai ${euro(L.totalBalance(L.accountBalances(data.accounts, data.transactions)))}.`),
+    h('h2', {}, 'Come si divide il mese'),
+    h('div', { cls: 'card' },
+      part('🌱', 'Risparmio', m.saved, extra ? `${euro(m.save)} fissi + ${euro(m.extraSaved)} dagli extra` : 'Messi da parte per primi'),
+      part('🔁', 'Impegni', m.commitments, `${over ? '⚠️ Oltre il tetto di ' : 'Tetto '}${euro(m.cap)} · ${m.due ? `da pagare ${euro(m.due)}` : 'tutto pagato'}`),
+      part('🎈', 'Libero', m.free, [m.boost && `${euro(m.boost)} di aiuto iniziale`, m.extraFree && `${euro(m.extraFree)} dagli extra`, m.refunds && `${euro(m.refunds)} di rimborsi`].filter(Boolean).join(' + ') || 'Quello che resta')),
+    isNow && h('div', { cls: 'card' }, h('div', { cls: 'top' }, h('span', {}, '✈️ Il tuo fondo'), h('b', { cls: 'num big' }, euro(s.fund))),
+      h('div', { cls: 'small muted' }, `Questo mese: ${euro(m.saved, { plus: true })}${m.fundSpent ? `, usati ${euro(m.fundSpent)}` : ''}. A fine mese si aggiunge l’avanzo del Libero.`)),
+    isNow && h('h2', {}, 'Libero nei prossimi mesi'),
+    isNow && h('div', { cls: 'card' }, next.map((x) => part('🗓️', L.monthName(x.ym), x.free, `Con ${euro(x.commitments)} di impegni${x.commitments > x.cap ? ' ⚠️' : ''}`))),
+    isNow && h('button', { cls: 'btn wide', onclick: openPlan }, 'Modifica il piano'),
   ];
 }
 
@@ -551,7 +528,7 @@ function openCategory(old) {
   };
   draw();
   const uses = data.transactions.filter((t) => t.categoryId === c.id).length;
-  const planned = data.recurring.some((r) => r.categoryId === c.id);
+  const planned = data.recurring.some((r) => r.categoryId === c.id) || data.meta.plan?.baseCategoryId === c.id;
   const others = data.categories.some((x) => x.kind === c.kind && !x.archived && x.id !== c.id);
   const secondary = (text, fn) => h('button', { type: 'button', cls: 'btn', onclick: () => guard(async () => { if (await fn() !== false) d.close(); }) }, text);
   const d = sheet(old ? 'Modifica categoria' : `Nuova categoria di ${c.kind}`, null, (error) => [
@@ -559,14 +536,14 @@ function openCategory(old) {
       h('label', { cls: 'field' }, h('span', {}, 'Nome'), name),
       h('div', { cls: 'field' }, h('span', {}, 'Icona'), grid), h('div', { cls: 'field' }, own),
       old && h('p', { cls: 'small muted field' }, uses === 0 ? 'Mai usata.'
-        : `Usata in ${uses} ${uses === 1 ? 'movimento' : 'movimenti'}. Se cambi nome o icona, cambiano anche lì. Se la archivi, lo storico resta.`, planned && ' La usa anche un movimento ricorrente.'),
+        : `Usata in ${uses} ${uses === 1 ? 'movimento' : 'movimenti'}. Se cambi nome o icona, cambiano anche lì. Se la archivi, lo storico resta.`, planned && ' La usa anche un ricorrente o il piano mensile.'),
       old && (old.archived || others) && secondary(old.archived ? 'Riattiva' : 'Archivia', async () => {
         await commit({ put: { categories: [{ ...old, archived: !old.archived }] } });
         toast(old.archived ? 'Categoria riattivata' : 'Categoria archiviata');
       }),
       old && uses === 0 && !planned && (old.archived || others) && secondary('Elimina', async () => {
         if (!await ask('Eliminare la categoria?', `“${old.name}” non è usata in nessun movimento.`, 'Elimina')) return false;
-        return commit({ del: { categories: [old.id], budgets: [old.id] } });
+        return commit({ del: { categories: [old.id] } });
       })),
     error, h('button', { cls: 'btn main' }, 'Salva'),
   ], async () => {
@@ -602,9 +579,9 @@ function viewCategories() {
 function exportBackup() {
   return guard(async () => {
     const at = now();
-    const { accounts, categories, transactions, recurring, budgets, meta } = data;
-    const text = await L.createBackup({ accounts, categories, transactions, recurring, budgets,
-      settings: { theme: meta.theme || 'auto', reminderDays: meta.reminderDays || 14 } }, at);
+    const { accounts, categories, transactions, recurring, meta } = data;
+    const text = await L.createBackup({ accounts, categories, transactions, recurring,
+      settings: { theme: meta.theme || 'auto', reminderDays: meta.reminderDays || 14, plan: meta.plan || null } }, at);
     const stamp = `${today()}-${new Date(at).toTimeString().slice(0, 5).replace(':', '')}`;
     const file = new File([text], `finanze-backup-${stamp}.json`, { type: 'application/json' });
     let done = false;
@@ -634,7 +611,7 @@ function importBackup() {
       return;
     }
     const when = new Date(b.exportedAt);
-    const count = (d) => `${d.transactions.length} movimenti, ${d.recurring.length} ricorrenti, ${d.budgets.length} budget, ${d.accounts.length} conti`;
+    const count = (d) => `${d.transactions.length} movimenti, ${d.recurring.length} ricorrenti, ${d.accounts.length} conti`;
     const ok = await ask('Ripristinare questo backup?',
       `Backup del ${L.formatDate(L.toISODate(when))}, ore ${when.toTimeString().slice(0, 5)}\n${count(b.data)}` +
       (data.accounts.length ? `\n\nSostituirà tutti i dati attuali (${count(data)}). Non si può annullare.` : ''), 'Ripristina');
@@ -643,7 +620,7 @@ function importBackup() {
     await DB.replaceAll(b.data, {
       theme: ['auto', 'chiaro', 'scuro'].includes(s.theme) ? s.theme : 'auto',
       reminderDays: [7, 14, 30].includes(s.reminderDays) ? s.reminderDays : 14,
-      lastBackupAt: b.exportedAt, lastChangeAt: b.exportedAt, firstUseAt: data.meta.firstUseAt || now(), snoozedUntil: 0, lastAccountId: null,
+      lastBackupAt: b.exportedAt, lastChangeAt: b.exportedAt, firstUseAt: data.meta.firstUseAt || now(), snoozedUntil: 0, lastAccountId: null, plan: s.plan || null,
     });
     navigator.storage?.persist?.();
     await reload();
@@ -689,7 +666,7 @@ function viewSummary() {
   const tile = (label, v, prev, cls) => h('div', { cls: 'card' }, h('span', { cls: 'small muted' }, label),
     h('b', { cls: `num ${cls}` }, euro(v)), h('span', { cls: 'small muted' }, delta(v - prev)));
   return [
-    monthNav(), ...notices(), dueCard(), tomorrowCard(), budgetCard(),
+    monthNav(), ...notices(), dueCard(), tomorrowCard(),
     h('div', { cls: 'card herocard' },
       h('span', { cls: 'small muted' }, isNow ? 'Saldo totale' : `Saldo al ${L.formatDate(end)}`),
       h('div', { cls: 'hero num' }, euro(L.totalBalance(balances)))),
@@ -732,7 +709,7 @@ function dayList(list) {
     box.append(h('button', { cls: 'row', onclick: () => openTransaction(t) },
       h('span', { cls: 'ico' }, transfer ? '🔄' : c.icon),
       h('div', { cls: 'grow' }, h('div', {}, transfer ? 'Trasferimento' : c.name),
-        h('div', { cls: 'small muted' }, t.note ? `${place} · ${t.note}` : place)),
+        h('div', { cls: 'small muted' }, [place, t.fromFund && '✈️ dal fondo', t.toFund && '✈️ nel fondo', t.note].filter(Boolean).join(' · '))),
       h('span', { cls: `num ${t.type === 'entrata' ? 'in' : transfer ? 'muted' : ''}` },
         transfer ? euro(t.amountCents) : euro(t.type === 'spesa' ? -t.amountCents : t.amountCents, { plus: true }))));
   }
@@ -933,7 +910,7 @@ function render() {
   const due = L.dueRecurring(data.recurring, today()).length;
   $('#nav').replaceChildren(item('riepilogo', '📊', 'Riepilogo', due, 'da confermare'), item('movimenti', '🧾', 'Movimenti'),
     h('button', { cls: 'add', onclick: () => openTransaction(null) }, h('span', {}, '+'), 'Aggiungi'),
-    item('budget', '🎯', 'Budget', visibleBudgets(budgetNow()).filter((b) => b.level).length, 'avvisi'), item('altro', '⚙️', 'Altro'));
+    item('budget', '🎯', 'Budget'), item('altro', '⚙️', 'Altro'));
 }
 
 /* ---------- Avvio ---------- */

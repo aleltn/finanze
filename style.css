@@ -134,3 +134,6 @@ button.card { display: block; text-align: left; } .big { font-size: 24px; } .cen
 .plan summary::-webkit-details-marker { display: none; } .plan summary::after { content: '▾'; margin-left: 6px; } .plan [open] summary::after { content: '▴'; }
 .planrow { display: flex; gap: 10px; align-items: baseline; padding: 9px 0; border-top: 1px solid var(--line); } .planrow .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .right { text-align: right; overflow-wrap: anywhere; max-width: 65%; }
+.herocard progress { background: #0003; margin: 10px 0 8px; } .herocard progress::-webkit-progress-bar { background: #0003; }
+.gold::-webkit-progress-value { background: var(--hero-ink); } .gold::-moz-progress-bar { background: var(--hero-ink); }
+.sheet .check { padding: 4px; }
