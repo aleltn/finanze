@@ -1,8 +1,8 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '2.0.1';
-export const BACKUP_FORMAT = 6; // 2: ricorrenti, 3: budget per categoria, 4: rate, 5: ogni 4 e 5 mesi, 6: piano mensile; i formati precedenti restano leggibili
+export const APP_VERSION = '2.2.0';
+export const BACKUP_FORMAT = 8; // 2: ricorrenti, 3: budget per categoria, 4: rate, 5: ogni 4 e 5 mesi, 6: piano mensile, 7: piano che parte dal mese dopo, 8: fondo su un conto a parte; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
 
@@ -251,13 +251,21 @@ export function validateRecurring(r, accounts, categories) {
 }
 
 /* ---------- Piano mensile ---------- */
-// plan: { start, boost, baseCategoryId, rules: [{ from, base, save, cap }] }
+// plan: { start, baseCategoryId, fundAccountId, rules: [{ from, base, save, cap }] }
 // Ogni regola vale dal suo mese in poi, così i mesi passati conservano la loro.
-// Si dividono solo i soldi che ci sono: Libero + impegni da pagare + pronti per il mese dopo + fondo = saldo, sempre.
-// L'entrata fissa che arriva in un mese vale per quello dopo; il primo mese si copre con il saldo iniziale.
+// Il fondo è il saldo di un conto a parte: ciò che si spende o si incassa lì non tocca il Libero.
+// Una volta al mese ci si sposta il risparmio, più extra e avanzo (o meno lo sforo) dei mesi chiusi.
+// L'entrata fissa che arriva in un mese vale per quello dopo: per questo il piano parte dal mese successivo a quello in cui lo si crea.
 
 export const REFUND_CATEGORY = 'e-rimborsi';
 export const ruleFor = (plan, ym) => plan.rules.findLast((r) => r.from <= ym) || plan.rules[0];
+
+/** I primi piani partivano dal mese in corso, con un aiuto iniziale (boost): ora partono dal mese dopo, senza aiuto. */
+export function upgradePlan(plan) {
+  if (!plan || !('boost' in plan)) return plan;
+  const { boost, ...rest } = plan;
+  return { ...rest, fundAccountId: null, start: addMonths(plan.start, 1) };
+}
 
 /** Nuove regole valide da `ym` in poi. */
 export function setRule(plan, ym, rule) {
@@ -267,14 +275,15 @@ export function setRule(plan, ym, rule) {
 /** Un mese del piano. Gli impegni sono i ricorrenti di spesa (abbonamenti e rate), pagati o ancora previsti. */
 export function planMonth(plan, transactions, recurring, ym, today) {
   const { base, save, cap } = ruleFor(plan, ym);
-  const r = { ym, base, save, cap, boost: ym === plan.start ? plan.boost : 0, extraSaved: 0, extraFree: 0, refunds: 0,
-    paid: 0, due: 0, spent: 0, fundSpent: 0, baseReceived: 0 };
+  const r = { ym, base, save, cap, extraSaved: 0, extraFree: 0, refunds: 0,
+    paid: 0, due: 0, spent: 0, fundSpent: 0, baseReceived: 0, moved: 0 };
+  const fundId = plan.fundAccountId;
   for (const t of transactions) {
     if (!t.date.startsWith(ym)) continue;
-    if (t.type === 'spesa') r[t.fromFund ? 'fundSpent' : t.recurringId ? 'paid' : 'spent'] += t.amountCents;
-    if (t.type !== 'entrata') continue;
+    if (t.type === 'trasferimento' && fundId) r.moved += (t.toAccountId === fundId ? t.amountCents : 0) - (t.accountId === fundId ? t.amountCents : 0);
+    if (t.type === 'spesa') r[fundId && t.accountId === fundId ? 'fundSpent' : t.recurringId ? 'paid' : 'spent'] += t.amountCents;
+    if (t.type !== 'entrata' || (fundId && t.accountId === fundId)) continue;
     if (t.categoryId === plan.baseCategoryId) r.baseReceived += t.amountCents;
-    else if (t.toFund) r.extraSaved += t.amountCents;
     else if (t.categoryId === REFUND_CATEGORY) r.refunds += t.amountCents;
     else {
       const half = Math.floor(t.amountCents / 2); // il centesimo dispari va al Libero
@@ -282,36 +291,42 @@ export function planMonth(plan, transactions, recurring, ym, today) {
     }
   }
   // Nei mesi chiusi non c'è più nulla "da pagare": gli arretrati pesano sul mese in corso
-  if (ym >= today.slice(0, 7)) r.due = recurringMonth(recurring, [], ym, today).due;
+  if (ym >= today.slice(0, 7)) r.due = recurringMonth(recurring.filter((x) => !fundId || x.accountId !== fundId), [], ym, today).due;
   r.commitments = r.paid + r.due;
-  r.saved = r.save + r.extraSaved;
-  r.free = r.base + r.boost + r.refunds + r.extraFree - r.save - r.commitments;
+  r.free = r.base + r.refunds + r.extraFree - r.save - r.commitments;
   r.left = r.free - r.spent;
   return r;
 }
 
 /**
- * Situazione di oggi. ready: entrata fissa già arrivata per il mese prossimo.
- * awaited: entrata fissa di questo mese non ancora arrivata (intanto la anticipa il fondo).
+ * Situazione di oggi, o null se il piano non è ancora partito.
+ * awaited: entrata fissa di questo mese non ancora arrivata. ready: già arrivata per il mese prossimo.
+ * toMove: quanto spostare ora sul conto del fondo; negativo se lo sforo supera il risparmio (si recupera nei mesi dopo).
+ * Conta tutto ciò che è già stato spostato, quindi ricariche anticipate, parziali o saltate si pareggiano da sole.
  */
 export function planStatus(plan, accounts, transactions, recurring, today) {
   const cur = today.slice(0, 7);
-  let month, ready = 0, awaited = 0;
+  if (cur < plan.start) return null;
+  let ready = Math.min(planMonth(plan, transactions, [], addMonths(plan.start, -1), today).baseReceived, ruleFor(plan, plan.start).base);
+  let month, awaited = 0, toMove = 0, carried = 0, extra = 0;
   for (let ym = plan.start; ym <= cur; ym = addMonths(ym, 1)) {
+    if (month) { carried = month.left; extra = month.extraSaved; toMove += carried + extra; }
     month = planMonth(plan, transactions, recurring, ym, today);
-    const missing = ym === plan.start ? 0 : Math.max(0, month.base - ready); // ciò che era avanzato in più resta nel fondo
+    toMove += month.save - month.moved;
+    const missing = Math.max(0, month.base - ready);
     awaited = Math.max(0, missing - month.baseReceived);
     ready = Math.max(0, month.baseReceived - missing);
   }
-  const balance = totalBalance(accountBalances(accounts, transactions));
-  const free = Math.max(0, month.left);
-  return { month, balance, free, ready, awaited, fund: balance - free - month.due - ready, daysLeft: daysInMonth(cur) - Number(today.slice(8)) + 1 };
+  const fund = plan.fundAccountId ? accountBalances(accounts, transactions).get(plan.fundAccountId) ?? 0 : null;
+  // other: differenze rimaste da prima del mese scorso (ricariche saltate o fatte in più)
+  return { month, fund, toMove, carried, extra, other: toMove + month.moved - month.save - carried - extra, ready, awaited,
+    daysLeft: daysInMonth(cur) - Number(today.slice(8)) + 1 };
 }
 
-const validPlan = (p, categories) => Boolean(p && isValidDate(`${p.start}-01`) && Number.isSafeInteger(p.boost)
+const validPlan = (p, categories, accounts) => Boolean(p && isValidDate(`${p.start}-01`)
   && categories.some((c) => c.id === p.baseCategoryId && c.kind === 'entrata') && Array.isArray(p.rules) && p.rules.length
   && p.rules.every((r, i) => r && isValidDate(`${r.from}-01`) && [r.base, r.save, r.cap].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_CENTS)
-    && (i === 0 || p.rules[i - 1].from < r.from)));
+    && (i === 0 || p.rules[i - 1].from < r.from)) && (p.fundAccountId == null || accounts.some((a) => a.id === p.fundAccountId)));
 
 /* ---------- Ricerca ---------- */
 
@@ -438,7 +453,8 @@ export async function readBackup(text) {
     const err = validateRecurring(r, d.accounts, d.categories);
     if (err || !Number.isSafeInteger(r.createdAt)) bad(`Il backup contiene un ricorrente non valido. ${err || ''}`.trim());
   }
-  if (d.settings.plan != null && !validPlan(d.settings.plan, d.categories)) bad('Il backup contiene un piano mensile non valido.');
+  if (d.settings.plan?.start && isValidDate(`${d.settings.plan.start}-01`)) d.settings.plan = upgradePlan(d.settings.plan);
+  if (d.settings.plan != null && !validPlan(d.settings.plan, d.categories, d.accounts)) bad('Il backup contiene un piano mensile non valido.');
   return { data: d, exportedAt: f.exportedAt };
 }
 
