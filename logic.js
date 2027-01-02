@@ -1,7 +1,7 @@
 // Regole e calcoli dell'app. Nessun accesso a schermo o archivio: tutto è testabile.
 // Gli importi sono SEMPRE centesimi interi.
 
-export const APP_VERSION = '1.7.0';
+export const APP_VERSION = '1.8.0';
 export const BACKUP_FORMAT = 5; // 2: ricorrenti, 3: budget, 4: rate, 5: ogni 4 e 5 mesi; i formati precedenti restano leggibili
 export const BACKUP_APP = 'finanze-personali';
 export const MAX_CENTS = 99_999_999_999; // 999.999.999,99 €
@@ -178,10 +178,12 @@ export const FREQUENCIES = {
   annuale: { label: 'Ogni anno', months: 12 },
 };
 
+export const addDays = (iso, n) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * DAY).toISOString().slice(0, 10);
+
 /** La scadenza successiva a nextDate. */
 export function followingDate({ nextDate, freq, day }) {
   const { days, months } = FREQUENCIES[freq];
-  if (days) return new Date(Date.parse(`${nextDate}T00:00:00Z`) + days * DAY).toISOString().slice(0, 10);
+  if (days) return addDays(nextDate, days);
   const ym = addMonths(nextDate.slice(0, 7), months);
   return `${ym}-${pad(Math.min(day, daysInMonth(ym)))}`;
 }
@@ -227,6 +229,55 @@ export function recurringMonth(recurring, transactions, ym, today) {
   items.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   const sum = (paid) => items.reduce((s, i) => (i.paid === paid ? s + i.cents : s), 0);
   return { items, paid: sum(true), due: sum(false), total: sum(true) + sum(false) };
+}
+
+/** Ricorrenti con una scadenza proprio nel giorno indicato (serve per "In arrivo domani"). */
+export function dueOn(recurring, date) {
+  return recurring.filter(isActive).map((r) => {
+    while (!isFinished(r) && r.nextDate < date) r = advance(r);
+    return r;
+  }).filter((r) => !isFinished(r) && r.nextDate === date);
+}
+
+/* ---------- Calendario ---------- */
+
+/** Dati dell'evento per il Calendario, dalla prima scadenza dopo oggi; null se non ce ne sono più. Senza importo. */
+export function calendarPlan(r, today) {
+  if (!isActive(r)) return null;
+  while (!isFinished(r) && r.nextDate <= today) r = advance(r);
+  if (isFinished(r)) return null;
+  const count = r.total ? r.total - r.done : null;
+  let last = r;
+  for (let i = 1; i < count; i++) last = advance(last);
+  const kind = { spesa: 'Pagamento', entrata: 'Entrata', trasferimento: 'Trasferimento' }[r.type];
+  return { id: r.id, title: `${kind}: ${r.note}`, first: r.nextDate, last: count ? last.nextDate : null, count, freq: r.freq, day: r.day };
+}
+
+function repeatRule({ freq, day, count }) {
+  if (count === 1) return null;
+  const { days, months } = FREQUENCIES[freq];
+  // Dal 29 al 31 si chiede "l'ultimo giorno possibile", altrimenti il calendario salterebbe i mesi corti
+  const short = { 29: ';BYMONTHDAY=28,29;BYSETPOS=-1', 30: ';BYMONTHDAY=28,29,30;BYSETPOS=-1', 31: ';BYMONTHDAY=-1' }[day] || '';
+  return `RRULE:${days ? `FREQ=WEEKLY;INTERVAL=${days / 7}` : `FREQ=MONTHLY;INTERVAL=${months}${short}`}${count ? `;COUNT=${count}` : ''}`;
+}
+
+/** File evento (.ics): alle 9:00 del giorno della scadenza, con avviso un giorno prima. */
+export function calendarFile(plan, now) {
+  const esc = (s) => s.replace(/[\\;,]/g, '\\$&').replace(/\s+/g, ' ');
+  const size = (s) => new TextEncoder().encode(s).length;
+  const fold = (line) => { // lo standard ammette righe di 75 byte al massimo
+    const out = [''];
+    for (const ch of line) { if (size(out.at(-1) + ch) > 75) out.push(' '); out[out.length - 1] += ch; }
+    return out.join('\r\n');
+  };
+  const d = plan.first.replace(/-/g, '');
+  return [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Finanze//IT', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'BEGIN:VEVENT',
+    `UID:${plan.id}@finanze`, `DTSTAMP:${new Date(now).toISOString().replace(/[-:]|\.\d+/g, '')}`,
+    `DTSTART:${d}T090000`, `DTEND:${d}T091500`, `SUMMARY:${esc(plan.title)}`, repeatRule(plan), 'TRANSP:TRANSPARENT',
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${esc(plan.title)}`, 'TRIGGER:-P1D', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ].filter(Boolean).map(fold).join('\r\n') + '\r\n';
 }
 
 export function validateRecurring(r, accounts, categories) {

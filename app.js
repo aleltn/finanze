@@ -292,6 +292,41 @@ function dueCard() {
         h('button', { cls: 'btn main', 'aria-label': `Conferma ${rec.note}`, onclick: () => guard(() => settle(rec, true)) }, 'Conferma')))));
 }
 
+function tomorrowCard() {
+  const list = L.dueOn(data.recurring, L.addDays(today(), 1));
+  if (!list.length) return null;
+  return h('div', { cls: 'card' }, h('b', {}, 'In arrivo domani'), list.map((r) => h('div', { cls: 'planrow' },
+    h('span', { cls: 'name' }, `${recIcon(r)} ${L.plannedNote(r)}`), h('span', { cls: `num ${r.type === 'entrata' ? 'in' : ''}` }, signed(r)))));
+}
+
+/** Avviso il giorno prima, affidato al Calendario dell'iPhone. */
+function openCalendar(r) {
+  const plan = L.calendarPlan(r, today());
+  const line = (label, text) => h('div', { cls: 'planrow' }, h('span', { cls: 'small muted name' }, label), h('b', { cls: 'right' }, text));
+  const repeat = plan.count === 1 ? 'Mai' : L.FREQUENCIES[plan.freq].label;
+  sheet('Avviso nel Calendario', null, (error) => [
+    h('div', { cls: 'scroll' },
+      h('div', { cls: 'card' }, line('Titolo', plan.title), line('Data', `${L.formatDate(plan.first)}, 9:00`), line('Ripeti', repeat),
+        plan.count > 1 && line('Fine ripetizione', L.formatDate(plan.last)), line('Avviso', '1 giorno prima')),
+      h('p', { cls: 'small muted field' }, 'Prova prima “Condividi evento” e cerca Calendario. Se non c’è, apri l’app Calendario, tocca + e copia i dati qui sopra.'),
+      plan.day > 28 && !L.FREQUENCIES[plan.freq].days && plan.count !== 1 && h('p', { cls: 'small muted field' }, `A mano, scegli il 28 invece del ${plan.day}: altrimenti il Calendario può saltare i mesi più corti.`),
+      h('p', { cls: 'small muted field' }, 'L’evento non contiene l’importo e non si aggiorna da solo: se modifichi, sospendi o elimini il ricorrente, correggilo anche nel Calendario.')),
+    error, h('button', { cls: 'btn main' }, 'Condividi evento'),
+  ], async () => {
+    const file = new File([L.calendarFile(plan, now())], 'promemoria-finanze.ics', { type: 'text/calendar' });
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return null; } catch (e) {
+        return e.name === 'AbortError' ? 'Condivisione annullata.' : 'Condivisione non riuscita: crea l’evento a mano con i dati qui sopra.';
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const a = h('a', { href: url, download: file.name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    return null;
+  });
+}
+
 function openRecurring(old) {
   const accounts = sortedAccounts().filter((a) => !a.archived || a.id === old?.accountId || a.id === old?.toAccountId);
   const r = old ? { ...old } : { id: crypto.randomUUID(), type: 'spesa', note: '', freq: 'mensile', nextDate: today(), day: null,
@@ -344,6 +379,7 @@ function openRecurring(old) {
         segmented([[false, 'Continuo'], [true, 'A rate']], limited, (v) => { limited = v; error.textContent = ''; drawPlan(); }, 'Durata')), planBox,
       h('p', { cls: 'small muted field' }, old ? 'Le modifiche valgono dalla prossima scadenza. I movimenti già registrati non cambiano.'
         : 'Se questo mese l’hai già registrato, scegli la scadenza successiva.'),
+      old && L.calendarPlan(old, today()) && h('button', { type: 'button', cls: 'btn', onclick: () => openCalendar(old) }, 'Aggiungi al Calendario'),
       old && !finished && secondary(old.paused ? 'Riattiva' : 'Sospendi', async () => {
         if (old.paused && !activeAccounts(old)) { error.textContent = 'Il conto è archiviato: riattivalo o scegline un altro e salva.'; return false; }
         await commit({ put: { recurring: [old.paused ? { ...L.skipPast(old, today()), paused: false } : { ...old, paused: true }] } });
@@ -653,7 +689,7 @@ function viewSummary() {
   const tile = (label, v, prev, cls) => h('div', { cls: 'card' }, h('span', { cls: 'small muted' }, label),
     h('b', { cls: `num ${cls}` }, euro(v)), h('span', { cls: 'small muted' }, delta(v - prev)));
   return [
-    monthNav(), ...notices(), dueCard(), budgetCard(),
+    monthNav(), ...notices(), dueCard(), tomorrowCard(), budgetCard(),
     h('div', { cls: 'card herocard' },
       h('span', { cls: 'small muted' }, isNow ? 'Saldo totale' : `Saldo al ${L.formatDate(end)}`),
       h('div', { cls: 'hero num' }, euro(L.totalBalance(balances)))),
