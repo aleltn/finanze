@@ -710,6 +710,8 @@ function viewSummary() {
   const end = `${month}-${L.daysInMonth(month)}`;
   const balances = L.accountBalances(data.accounts, data.transactions, isNow ? null : end);
   const c = L.compareMonths(data.transactions, month, today());
+  const total = L.totalBalance(balances), fundAcc = byId(data.accounts, data.meta.plan?.fundAccountId), fund = fundAcc ? balances.get(fundAcc.id) : 0;
+  const half = (label, cents) => h('div', { cls: 'card herocard' }, h('span', { cls: 'small muted' }, label), h('b', { cls: 'num' }, euro(cents)));
   const delta = (v) => (v === 0 ? 'come' : `${euro(v, { plus: true })} su`) + ` ${c.label}`;
   const tile = (label, v, prev, cls) => h('div', { cls: 'card' }, h('span', { cls: 'small muted' }, label),
     h('b', { cls: `num ${cls}` }, euro(v)), h('span', { cls: 'small muted' }, delta(v - prev)));
@@ -717,8 +719,9 @@ function viewSummary() {
     monthNav(), ...notices(), dueCard(), tomorrowCard(),
     h('div', { cls: 'card herocard' },
       h('span', { cls: 'small muted' }, isNow ? 'Saldo totale' : `Saldo al ${L.formatDate(end)}`),
-      h('div', { cls: 'hero num' }, euro(L.totalBalance(balances)))),
-    h('div', { cls: 'card list' }, sortedAccounts().filter((a) => !a.archived || balances.get(a.id) !== 0).map((a) =>
+      h('div', { cls: 'hero num' }, euro(total))),
+    fundAcc && h('div', { cls: 'tiles halves' }, half('💳 Fuori dal fondo', total - fund), half('✈️ Fondo', fund)),
+    h('div', { cls: 'card list' }, sortedAccounts().filter((a) => a !== fundAcc && (!a.archived || balances.get(a.id) !== 0)).map((a) =>
       h('div', { cls: 'row' }, h('span', { cls: 'ico' }, accIcon(a)), h('div', { cls: 'grow' }, h('div', {}, a.name)),
         h('span', { cls: `num ${balances.get(a.id) < 0 ? 'bad' : ''}` }, euro(balances.get(a.id)))))),
     h('div', { cls: 'tiles' },

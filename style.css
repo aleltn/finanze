@@ -138,3 +138,4 @@ button.card { display: block; text-align: left; } .big { font-size: 24px; } .cen
 .gold::-webkit-progress-value { background: var(--hero-ink); } .gold::-moz-progress-bar { background: var(--hero-ink); }
 .sheet .check { padding: 4px; }
 .big { font-size: 24px; } .move { border-top: 1px solid var(--line, #8883); margin-top: 12px; padding-top: 12px; } .move .top { display: flex; justify-content: space-between; gap: 12px; } .move .btn { margin-top: 12px; }
+.halves .num { color: var(--hero-ink); }
